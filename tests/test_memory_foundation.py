@@ -1,0 +1,145 @@
+"""记忆基础设施测试，不访问真实服务。"""
+
+import json
+
+import pytest
+
+from corecoder import session
+from corecoder.memory.config import MemoryConfig
+from corecoder.memory.embeddings import EmbeddingClient
+from corecoder.memory.http import MemoryServiceError
+from corecoder.memory.vector_store import VectorStore
+from corecoder.storage import data_dir, project_id, project_root
+
+
+def test_project_identity_and_data_directory(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").write_text("gitdir: elsewhere")
+    child = root / "src"
+    child.mkdir()
+    monkeypatch.chdir(child)
+    monkeypatch.setattr("corecoder.storage._load_dotenv", lambda: None)
+    monkeypatch.delenv("CORECODER_DATA_DIR", raising=False)
+    assert project_root() == root
+    assert project_id(child) == project_id(root)
+    assert project_id(tmp_path) != project_id(root)
+    assert data_dir() == root / ".corecoder-data"
+    assert not data_dir().exists()
+    monkeypatch.setenv("CORECODER_DATA_DIR", "data")
+    assert data_dir() == root / "data"
+
+
+def test_session_identity_and_project_guard(tmp_path, monkeypatch):
+    monkeypatch.setattr(session, "SESSIONS_DIR", tmp_path)
+    sid = session.save_session([], "model", project="project-a")
+    session.save_session([{"role": "user", "content": "new"}], "model", sid, "project-a")
+    assert len(list(tmp_path.glob("*.json"))) == 1
+    assert session.load_session(sid, "project-b") is None
+    with pytest.raises(ValueError, match="不能覆盖"):
+        session.save_session([], "model", sid, "project-b")
+    assert session.load_session(sid, "project-a")[0][0]["content"] == "new"
+    assert json.loads((tmp_path / f"{sid}.json").read_text())["project_id"] == "project-a"
+
+
+def test_memory_config_reads_independent_credentials(monkeypatch):
+    monkeypatch.setattr("corecoder.memory.config._load_dotenv", lambda: None)
+    monkeypatch.setenv("EMBED_MODEL_TYPE", "dashscope")
+    monkeypatch.setenv("EMBED_MODEL_NAME", "text-embedding-v4")
+    monkeypatch.setenv("EMBED_API_KEY", "embedding-key")
+    monkeypatch.setenv("QDRANT_API_KEY", "vector-key")
+    config = MemoryConfig.from_env()
+    assert not hasattr(config, "embed_type")  # 旧环境变量不再影响协议选择。
+    assert config.embed_model == "text-embedding-v4"
+    assert config.embed_key == "embedding-key"
+    assert config.qdrant_key == "vector-key"
+
+
+def test_agent_reset_starts_new_session():
+    from corecoder.agent import Agent
+    agent = Agent(llm=None, tools=[])
+    original = agent.session_id
+    project = agent.project_id
+    agent.reset()
+    assert agent.session_id != original
+    assert agent.project_id == project
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com/v1", "https://example.com/v1/embeddings",
+    "https://example.com/compatible-mode/v1/",
+])
+def test_embedding_batch_order_and_protocol(monkeypatch, url):
+    calls = []
+    config = MemoryConfig(embed_model="text-embedding-v4", embed_key="secret", embed_url=url)
+    def request(url, method, body, headers):
+        calls.append((url, body))
+        assert method == "POST"
+        assert headers == {"Authorization": "Bearer secret"}
+        assert set(body) == {"model", "input", "encoding_format"}
+        batch = body["input"]
+        items = [{"index": i, "embedding": [float(i), 1.0]} for i in reversed(range(len(batch)))]
+        return {"data": items}
+    monkeypatch.setattr("corecoder.memory.embeddings.request_json", request)
+    client = EmbeddingClient(config)
+    vectors = client.embed(["文本"] * 11)
+    assert len(calls) == 2
+    assert len(vectors) == 11 and vectors[0] == [0.0, 1.0]
+    assert client.dimension == 2
+    assert "secret" not in repr(config)
+    assert calls[0][0] == url.rstrip("/") + ("" if url.rstrip("/").endswith("/embeddings") else "/embeddings")
+
+
+def test_embedding_version_uses_normalized_endpoint():
+    def client(url, model="m"):
+        return EmbeddingClient(MemoryConfig(embed_model=model, embed_key="k", embed_url=url))
+    assert client("https://example.com/v1/").version == client("https://example.com/v1/embeddings").version
+    assert client("https://example.com/v1").version != client("https://example.com/v1", "other").version
+
+
+@pytest.mark.parametrize("vector", [[1.0], [float("nan"), 1.0], [True, 1.0]])
+def test_embedding_rejects_invalid_vector(monkeypatch, vector):
+    client = EmbeddingClient(MemoryConfig(embed_model="m", embed_key="k", embed_url="https://example.com/v1"))
+    client.dimension = 2
+    monkeypatch.setattr("corecoder.memory.embeddings.request_json",
+                        lambda *args: {"data": [{"index": 0, "embedding": vector}]})
+    with pytest.raises(MemoryServiceError):
+        client.embed(["text"])
+
+
+def test_vector_store_isolates_projects_and_checks_dimensions(monkeypatch):
+    calls = []
+    def request(url, method, body, headers):
+        calls.append((url, method, body))
+        return {"status": "ok", "result": {"points": []}}
+    monkeypatch.setattr("corecoder.memory.vector_store.request_json", request)
+    config = MemoryConfig(qdrant_url="https://example.com")
+    a = VectorStore(config, "a", 2, "v1")
+    b = VectorStore(config, "b", 2, "v1")
+    a.upsert("same", "text", [1., 2.])
+    a.search([1., 2.])
+    a.delete("same")
+    assert a._point_id("same") != b._point_id("same")
+    for _, _, body in calls[1:]:
+        assert body["filter"]["must"][0]["match"]["value"] == "a"
+    with pytest.raises(ValueError):
+        a.search([1.])
+    assert a.collection != VectorStore(config, "a", 2, "v2").collection
+
+
+def test_existing_collection_must_match(monkeypatch):
+    store = VectorStore(MemoryConfig(qdrant_url="https://example.com"), "p", 2, "v")
+    monkeypatch.setattr(store, "_request", lambda *a: {"config": {"params": {"vectors": {"size": 3}}}})
+    with pytest.raises(MemoryServiceError, match="不匹配"):
+        store.ensure_collection()
+
+
+def test_service_errors_do_not_leak_credentials(monkeypatch):
+    from corecoder.memory.http import request_json
+    class BrokenOpener:
+        def open(self, *args, **kwargs):
+            raise OSError("secret-key")
+    monkeypatch.setattr("corecoder.memory.http.build_opener", lambda *a: BrokenOpener())
+    with pytest.raises(MemoryServiceError) as error:
+        request_json("https://example.com", "GET")
+    assert "secret-key" not in str(error.value)

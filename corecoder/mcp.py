@@ -23,10 +23,11 @@ from pathlib import Path
 
 from . import __version__
 from .tools.base import Tool
+from .storage import data_dir
 
 log = logging.getLogger(__name__)
 
-CONFIG_FILE = Path.home() / ".corecoder" / "mcp.json"
+CONFIG_FILE = data_dir() / "mcp.json"
 PROTOCOL_VERSION = "2025-06-18"
 INIT_TIMEOUT = 15  # seconds for initialize + tools/list at startup
 CALL_TIMEOUT = 60  # seconds for one tools/call

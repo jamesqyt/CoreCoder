@@ -18,7 +18,9 @@ import json
 import threading
 from pathlib import Path
 
-DEFAULT_STORE = Path.home() / ".corecoder" / "permissions.json"
+from .storage import data_dir
+
+DEFAULT_STORE = data_dir() / "permissions.json"
 
 
 class Permission:

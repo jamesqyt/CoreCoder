@@ -1,7 +1,6 @@
 """Interactive REPL - the user-facing terminal interface."""
 
 import argparse
-import os
 import sys
 
 from prompt_toolkit import prompt as pt_prompt
@@ -19,6 +18,8 @@ from .llm import LLM, LiteLLM
 from .mcp import load_mcp_tools
 from .permissions import DEFAULT_STORE, Permission
 from .session import list_sessions, load_session, save_session
+from .session import _normalize_session_id
+from .storage import data_dir
 from .tools import ALL_TOOLS
 
 console = Console()
@@ -119,6 +120,7 @@ def main():
         loaded = load_session(args.resume)
         if loaded:
             agent.messages, loaded_model = loaded
+            agent.session_id = _normalize_session_id(args.resume)
             # restore the model from the saved session unless overridden by CLI
             if not args.model:
                 agent.llm.model = loaded_model
@@ -191,13 +193,14 @@ def _repl(agent: Agent, config: Config):
         + (f"  Base: [dim]{config.base_url}[/dim]" if config.base_url else "")
         + f"\nPermissions: [cyan]{mode}[/cyan]"
         + (f"\nHooks: [cyan]{len(agent.hooks.pre)} pre, {len(agent.hooks.post)} post[/cyan]"
-           " from ~/.corecoder/hooks.json" if agent.hooks else "")
-        + (f"\nMCP: [cyan]{mcp_count} tools[/cyan] from ~/.corecoder/mcp.json" if mcp_count else "")
+           f" from {data_dir() / 'hooks.json'}" if agent.hooks else "")
+        + (f"\nMCP: [cyan]{mcp_count} tools[/cyan] from {data_dir() / 'mcp.json'}" if mcp_count else "")
         + "\nType [bold]/help[/bold] for commands, [bold]Ctrl+C[/bold] to cancel, [bold]quit[/bold] to exit.",
         border_style="blue",
     ))
 
-    hist_path = os.path.expanduser("~/.corecoder_history")
+    data_dir().mkdir(parents=True, exist_ok=True)
+    hist_path = str(data_dir() / "history")
     history = FileHistory(hist_path)
 
     # Enter submits, Escape+Enter inserts a newline (for pasting code blocks etc.)
@@ -281,7 +284,7 @@ def _repl(agent: Agent, config: Config):
                 console.print(f"[dim]Nothing to compress ({before} tokens, {len(agent.messages)} messages)[/dim]")
             continue
         if user_input == "/save":
-            sid = save_session(agent.messages, config.model)
+            sid = save_session(agent.messages, config.model, agent.session_id, agent.project_id)
             console.print(f"[green]Session saved: {sid}[/green]")
             console.print(f"Resume with: corecoder -r {sid}")
             continue
@@ -352,7 +355,7 @@ def _mcp(arg: str):
     parts = arg.split()
     if not parts:
         if not mcp._live_clients:
-            console.print("[dim]No MCP servers running (configure ~/.corecoder/mcp.json).[/dim]")
+            console.print(f"[dim]No MCP servers running (configure {data_dir() / 'mcp.json'}).[/dim]")
         for client in mcp._live_clients:
             if client.error is None:
                 console.print(f"  [cyan]{client.name}[/cyan]: alive, {len(client.tools)} tools")

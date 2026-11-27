@@ -14,6 +14,8 @@ import inspect
 
 from .context import ContextManager
 from .llm import LLM
+from .session import _new_session_id
+from .storage import project_id, project_root
 from .permissions import Permission
 from .prompt import PLAN_MODE_PROMPT, system_prompt
 from .tools import ALL_TOOLS
@@ -33,6 +35,9 @@ class Agent:
         hooks=None,
     ):
         self.llm = llm
+        self.project_root = project_root()
+        self.project_id = project_id(self.project_root)
+        self.session_id = _new_session_id()
         self.tools = tools if tools is not None else ALL_TOOLS  # 加载可用工具
         self.permission = permission    # 用于权限控制
         self.hooks = hooks      # 生命周期的钩子
@@ -236,6 +241,7 @@ class Agent:
     def reset(self):
         """Clear conversation history."""
         self.messages.clear()
+        self.session_id = _new_session_id()  # 重置对话后开始新的会话身份。
         # a user-visible reset must not leak the dead conversation's checklist
         # into the next system prompt
         todo = self._tool_by_name.get("todo_write")

@@ -12,7 +12,9 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-CHECKPOINTS_FILE = Path.home() / ".corecoder" / "checkpoints.json"
+from .storage import data_dir
+
+CHECKPOINTS_FILE = data_dir() / "checkpoints.json"
 
 @dataclass
 class _Checkpoint:

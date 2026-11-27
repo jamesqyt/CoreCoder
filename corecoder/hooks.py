@@ -17,10 +17,11 @@ import subprocess
 from pathlib import Path
 
 from .shell import run_shell
+from .storage import data_dir
 
 log = logging.getLogger(__name__)
 
-HOOKS_FILE = Path.home() / ".corecoder" / "hooks.json"
+HOOKS_FILE = data_dir() / "hooks.json"
 TIMEOUT = 10  # seconds; a hung hook must not hang the agent
 
 

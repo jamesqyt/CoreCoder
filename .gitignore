@@ -15,4 +15,5 @@ venv/
 .DS_Store
 .pytest_cache/
 .tmp/
+.corecoder-data/
 *.md

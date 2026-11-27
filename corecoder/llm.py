@@ -13,9 +13,10 @@ import json
 import threading
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from openai import APIConnectionError, APIError, APITimeoutError, BadRequestError, OpenAI, RateLimitError
+
+from .storage import data_dir
 
 
 @dataclass
@@ -88,7 +89,7 @@ _PRICING = {
 }
 
 # same shape as the table above; entries here win over the built-ins
-PRICING_FILE = Path.home() / ".corecoder" / "pricing.json"
+PRICING_FILE = data_dir() / "pricing.json"
 
 
 def _load_pricing() -> dict:
