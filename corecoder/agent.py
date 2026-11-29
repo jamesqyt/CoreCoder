@@ -11,10 +11,17 @@ which means it's done working and ready to report back.
 
 import concurrent.futures
 import inspect
+import copy
+import logging
+import sqlite3
+from uuid import uuid4
 
 from .context import ContextManager
 from .llm import LLM
-from .session import _new_session_id
+from .session import SessionState, _new_session_id, get_state_store, save_state
+from .memory.models import now
+from .messages import MessageRecord, repair_pending
+from .state_store import StorageFullError
 from .storage import project_id, project_root
 from .permissions import Permission
 from .prompt import PLAN_MODE_PROMPT, system_prompt
@@ -33,17 +40,34 @@ class Agent:
         max_rounds: int = 50,
         permission=None,
         hooks=None,
+        state_store=None,
+        parent_session_id: str | None = None,
     ):
         self.llm = llm
         self.project_root = project_root()
         self.project_id = project_id(self.project_root)
         self.session_id = _new_session_id()
-        self.tools = tools if tools is not None else ALL_TOOLS  # 加载可用工具
+        self.state_store = state_store if state_store is not None else get_state_store()
+        self.parent_session_id = parent_session_id
+        self._sequence = 0
+        self._turn_id = "turn_" + uuid4().hex
+        self._created_at = now()
+        self.turn_status = "finished"
+        self.pinned = False
+        self.history_incomplete = False
+        self.snapshot_truncated = False
+        self.storage_error: str | None = None
+        # 默认工具模板不能共享会话状态，否则恢复待办会污染其他 Agent。
+        self.tools = tools if tools is not None else [copy.copy(tool) for tool in ALL_TOOLS]
+        if tools is None:
+            for tool in self.tools:
+                if isinstance(tool, TodoWriteTool):
+                    tool._tasks = []
         self.permission = permission    # 用于权限控制
         self.hooks = hooks      # 生命周期的钩子
-        self._tool_by_name = {t.name: t for t in self.tools}    
-        self.messages: list[dict] = []
-        self.context = ContextManager(max_tokens=max_context_tokens)
+        self._tool_by_name = {t.name: t for t in self.tools}
+        self.messages: list[dict] = []      # 可以看作是实际的上下文，是整个对话历史
+        self.context = ContextManager(max_tokens=max_context_tokens)    # 一个 ContextManager 实例，专门负责上下文压缩
         self.max_rounds = max_rounds
         self._system = system_prompt(self.tools)    # 根据当前加载的工具集，动态生成系统提示词
         self.plan_mode = False  # toggled by /plan; while on, mutating tools are refused
@@ -75,10 +99,119 @@ class Agent:
         """ 转化为openai的工具格式"""
         return [t.schema() for t in self.tools]
 
+    def _state(self) -> SessionState:
+        """ 把当前 Agent 状态打包为 SessionState"""
+        return SessionState(
+            session_id=self.session_id,
+            project_id=self.project_id,
+            model=getattr(self.llm, "model", "unknown"),
+            working_messages=copy.deepcopy(self.messages),
+            todo_tasks=copy.deepcopy(self._todo._tasks) if self._todo else [],
+            plan_mode=self.plan_mode,
+            snapshot_sequence=self._sequence,
+            turn_status=self.turn_status,
+            parent_session_id=self.parent_session_id,
+            created_at=self._created_at, updated_at=now(),
+            pinned=self.pinned,
+            snapshot_truncated=self.snapshot_truncated,
+            history_incomplete=self.history_incomplete,
+        )
+
+    def _storage_failed(self, exc):
+        """ 明确报告保存失败，标记历史不完整"""
+        self.history_incomplete = True
+        error = f"会话保存失败：{exc}。当前对话继续，但部分历史可能无法恢复。"
+        if error != self.storage_error:
+            logging.getLogger(__name__).warning(error)
+        self.storage_error = error
+
+    def save(self) -> bool:
+        """保存最新快照；失败必须可见，不能误报成功。"""
+        try:
+            saved = save_state(self._state(), store=self.state_store)
+            self.snapshot_truncated = saved.snapshot_truncated
+            self.storage_error = None
+            return True
+        except (OSError, sqlite3.Error, ValueError, StorageFullError) as exc:
+            self._storage_failed(exc)
+            return False
+
+    def _record_message(self, message: dict, origin: str = "interaction"):
+        """ 记录新交互并保存快照"""
+        self.messages.append(copy.deepcopy(message))
+        self._sequence += 1
+        try:
+            record = MessageRecord.create(message, self.session_id, self._turn_id, self._sequence,
+                                          self.state_store.policy.message_bytes, origin)
+            saved = save_state(self._state(), [record], store=self.state_store)
+            self.snapshot_truncated = saved.snapshot_truncated
+            self.storage_error = None
+        except (OSError, sqlite3.Error, ValueError, StorageFullError) as exc:
+            self._storage_failed(exc)
+
+    def restore(self, state: SessionState):
+        """恢复本地状态，不恢复权限，也不重放执行结果未知的工具。"""
+        if state.project_id != self.project_id:
+            raise ValueError("不能恢复其他项目的会话")
+        state = SessionState(**state.to_dict())
+        self.session_id = state.session_id
+        self.messages = copy.deepcopy(state.working_messages)
+        self._sequence = state.snapshot_sequence
+        self._created_at = state.created_at
+        self.parent_session_id = state.parent_session_id
+        self.plan_mode = state.plan_mode
+        self.pinned = state.pinned
+        self.history_incomplete = state.history_incomplete
+        self.snapshot_truncated = state.snapshot_truncated
+        self.turn_status = "interrupted" if state.turn_status == "running" else state.turn_status
+        if self._todo:
+            self._todo.execute(copy.deepcopy(state.todo_tasks))
+        self._repair_history()
+        if self.snapshot_truncated or self.history_incomplete:
+            logging.getLogger(__name__).warning("恢复的会话包含截断或不完整历史。")
+        self.save()
+
+    def _repair_history(self):
+        """ 修补未知工具结果并记录恢复来源"""
+        original = {id(message) for message in self.messages}
+        if not repair_pending(self.messages):
+            return
+        self.history_incomplete = True
+        logging.getLogger(__name__).warning("会话中有执行结果未知的工具，已补占位；请检查实际状态。")
+        records = []
+        try:
+            for message in self.messages:
+                if id(message) not in original:
+                    self._sequence += 1
+                    records.append(MessageRecord.create(message, self.session_id, self._turn_id, self._sequence,
+                                                        self.state_store.policy.message_bytes, "recovery"))
+            save_state(self._state(), records, store=self.state_store)
+        except (OSError, sqlite3.Error, ValueError, StorageFullError) as exc:
+            self._storage_failed(exc)
+
     def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None) -> str:
+        self._turn_id = "turn_" + uuid4().hex
+        self.turn_status = "running"
+        try:
+            result = self._chat(user_input, on_token, on_tool, on_reasoning)
+            if self.turn_status == "running":
+                self.turn_status = "finished"
+            return result
+        except KeyboardInterrupt:
+            self.turn_status = "interrupted"
+            raise
+        except Exception:
+            self.turn_status = "failed"
+            self._repair_history()
+            raise
+        finally:
+            self.save()
+
+    def _chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None) -> str:
         """Process one user message. May involve multiple LLM/tool rounds."""
-        self.messages.append({"role": "user", "content": user_input})
-        self.context.maybe_compress(self.messages, self.llm) # 执行可能的上下文压缩
+        self._record_message({"role": "user", "content": user_input})
+        if self.context.maybe_compress(self.messages, self.llm):
+            self.save()
 
         for _ in range(self.max_rounds):
             resp = self.llm.chat(
@@ -90,12 +223,12 @@ class Agent:
 
             # no tool calls -> LLM is done, return text
             if not resp.tool_calls:
-                self.messages.append(resp.message)
-                return resp.content
+                self._record_message(resp.message)  # 完整的 assistant 消息
+                return resp.content     # 模型最终生成的文本回复
 
             # tool calls -> execute (parallel when multiple, like Claude Code's
             # StreamingToolExecutor which runs independent tools concurrently)
-            self.messages.append(resp.message)
+            self._record_message(resp.message)
 
             try:
                 if len(resp.tool_calls) == 1:
@@ -106,7 +239,7 @@ class Agent:
                     if result is None:
                         result = self._exec_tool(tc)
                         self._post_hooks(tc, result)
-                    self.messages.append({
+                    self._record_message({
                         "role": "tool",
                         "tool_call_id": tc.id,
                         "content": result,
@@ -115,7 +248,7 @@ class Agent:
                     # parallel execution for multiple tool calls
                     results = self._exec_tools_parallel(resp.tool_calls, on_tool)
                     for tc, result in zip(resp.tool_calls, results):
-                        self.messages.append({
+                        self._record_message({
                             "role": "tool",
                             "tool_call_id": tc.id,
                             "content": result,
@@ -128,7 +261,9 @@ class Agent:
 
             # compress if tool outputs are big
             self.context.maybe_compress(self.messages, self.llm)
+            self.save()
 
+        self.turn_status = "round_limit"
         return "(reached maximum tool-call rounds)"
 
     def _pre_hooks(self, tc) -> str | None:
@@ -232,16 +367,23 @@ class Agent:
         answered = {m.get("tool_call_id") for m in self.messages if m.get("role") == "tool"}
         for tc in tool_calls:
             if tc.id not in answered:
-                self.messages.append({
+                self._record_message({
                     "role": "tool",
                     "tool_call_id": tc.id,
                     "content": "[interrupted]",
-                })
+                }, origin="recovery")
 
     def reset(self):
         """Clear conversation history."""
+        if self.messages:
+            self.save()
         self.messages.clear()
         self.session_id = _new_session_id()  # 重置对话后开始新的会话身份。
+        self._sequence = 0
+        self._created_at = now()
+        self.turn_status = "finished"
+        self.history_incomplete = self.snapshot_truncated = self.pinned = False
+        self.storage_error = None
         # a user-visible reset must not leak the dead conversation's checklist
         # into the next system prompt
         todo = self._tool_by_name.get("todo_write")

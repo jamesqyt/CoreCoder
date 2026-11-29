@@ -65,9 +65,9 @@ def test_save_then_sessions_lists_it(monkeypatch, capsys, tmp_path):
 
     out = capsys.readouterr().out
     assert "Session saved: session_" in out
-    saved = list(tmp_path.glob("*.json"))
+    saved = agent.state_store.list_sessions(agent.project_id)
     assert len(saved) == 1
-    assert saved[0].stem in out  # /sessions printed the same id
+    assert saved[0]["session_id"] in out
     assert "remember this" in out  # and its first-user-message preview
 
 

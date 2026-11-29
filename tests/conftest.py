@@ -5,6 +5,16 @@ import pytest
 from corecoder import Config, checkpoints, cli
 from corecoder import llm as llm_module
 from corecoder.tools import ALL_TOOLS
+from corecoder import session
+
+
+@pytest.fixture(autouse=True)
+def _state_isolated(tmp_path, monkeypatch):
+    """自动保存不得污染真实会话，测试的容量策略也不读取用户设置。"""
+    monkeypatch.setattr(session, "STATE_FILE", tmp_path / "state.sqlite3")
+    monkeypatch.setattr(session, "SESSIONS_DIR", tmp_path / "legacy")
+    for name in ("MESSAGE_BYTES", "SNAPSHOT_BYTES", "SESSION_BYTES", "TOTAL_BYTES", "HISTORY_DAYS"):
+        monkeypatch.delenv("CORECODER_" + name, raising=False)
 
 
 @pytest.fixture(autouse=True)

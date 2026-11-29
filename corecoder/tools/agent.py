@@ -90,6 +90,8 @@ class AgentTool(Tool):
             # the sub-agent answers to the same consent layer and hooks as the parent
             permission=parent.permission,
             hooks=parent.hooks,
+            state_store=parent.state_store,
+            parent_session_id=parent.session_id,
         )
 
     def _dependency_waves(self, work: list[dict]) -> list[list[dict]]:

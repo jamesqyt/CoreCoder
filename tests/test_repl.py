@@ -77,7 +77,9 @@ def test_save_writes_a_session_file(monkeypatch, tmp_path, capsys):
 
     repl_with(monkeypatch, agent, ["/save", "quit"])
 
-    assert len(list(tmp_path.glob("*.json"))) == 1
+    saved = agent.state_store.load_session(agent.project_id, agent.session_id)
+    assert saved.working_messages[-1]["content"] == "saved reply"
+    assert not list(tmp_path.glob("*.json"))  # 新会话不再重复导出 JSON。
     assert "Session saved:" in capsys.readouterr().out
 
 
