@@ -59,9 +59,28 @@ class Memory:
     revision: int = 1       # 记忆的版本
     supersedes: str | None = None       # 被当前记忆替代的旧记忆 ID（被新记忆覆盖）
     expires_at: str | None = None       # 过期时间
+    evidence_at: str | None = None  # 原始证据时间，清理原消息后仍可检查新旧顺序。
+    scope: str = "project"
+    scope_value: str | None = None
+    topic: str | None = None
+    key: str | None = None
 
     def __post_init__(self):
         require_text(self.id, "记忆 ID")
+        if self.scope not in {"project", "path", "session"}:
+            raise ValueError("记忆作用域无效")
+        if self.scope == "project" and self.scope_value is not None:
+            raise ValueError("项目作用域不需要额外目标")
+        if self.scope != "project":
+            require_text(self.scope_value, "作用域目标", 1024)
+        if self.scope == "path":
+            path = PurePosixPath(self.scope_value)
+            if path.is_absolute() or ".." in path.parts or ":" in self.scope_value or "\\" in self.scope_value:
+                raise ValueError("作用域必须使用项目相对路径")
+            self.scope_value = path.as_posix()
+        for value in (self.topic, self.key):
+            if value is not None:
+                require_text(value, "记忆主题或事实键")
         require_text(self.project_id, "项目 ID")
         require_text(self.content, "记忆正文", 16384)
         if self.kind not in {"semantic", "episodic", "procedural"}:
@@ -92,7 +111,7 @@ class Memory:
             if PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts or "\\" in path or ":" in path:
                 raise ValueError("关联文件必须使用项目相对路径")
             
-        for value in (self.created_at, self.updated_at, self.expires_at):
+        for value in (self.created_at, self.updated_at, self.expires_at, self.evidence_at):
             if value is not None:
                 check_time(value)
 

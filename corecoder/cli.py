@@ -175,6 +175,7 @@ def _run_once(agent: Agent, prompt: str):
 
     try:
         agent.chat(prompt, on_token=on_token, on_tool=on_tool, on_reasoning=on_reasoning)
+        agent.flush_memory()
     except KeyboardInterrupt:
         console.print("\n[yellow]Interrupted.[/yellow]")
         sys.exit(130)
@@ -227,6 +228,7 @@ def _repl(agent: Agent, config: Config):
                 prompt_continuation="...  ",
             ).strip()
         except (EOFError, KeyboardInterrupt):
+            agent.flush_memory()
             console.print("\nBye!")
             break
 
@@ -237,6 +239,7 @@ def _repl(agent: Agent, config: Config):
         if user_input.lower() in ("quit", "exit", "/quit", "/exit"):
             if agent.messages:
                 agent.save()
+                agent.flush_memory()
             break
         if user_input == "/help":
             _show_help()
@@ -301,10 +304,17 @@ def _repl(agent: Agent, config: Config):
             else:
                 console.print(agent.storage_error, markup=False)
             continue
+        if user_input == "/memory" or user_input.startswith("/memory "):
+            try:
+                console.print(agent.memory.command(agent.project_id, agent.session_id, user_input[7:].strip()), markup=False)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                console.print(f"记忆操作失败：{exc}", markup=False)
+            continue
         if user_input == "/storage":
             store = agent.state_store
             console.print(f"状态存储：{store.path}\n占用：{store.disk_bytes()} 字节；预算：{store.policy.total_bytes} 字节", markup=False)
             console.print(agent.storage_error or "最近一次保存未报告错误", markup=False)
+            console.print(f"记忆提取：{agent.memory.last_error or '未报告错误'}", markup=False)
             continue
         if user_input == "/storage clean":
             try:
@@ -423,6 +433,7 @@ def _show_help():
         "  /undo          Revert the most recent file change\n"
         "  /plan          Toggle plan mode: read-only, then a plan to approve\n"
         "  /save          Save session to disk\n"
+        "  /memory        查看、审核和维护记忆：status/list/show/confirm/reject/invalidate/history/retry\n"
         "  /storage       查看本地状态存储用量；/storage clean 清理过期会话\n"
         "  /pin /unpin    固定或取消固定当前会话\n"
         "  /sessions      List saved sessions\n"

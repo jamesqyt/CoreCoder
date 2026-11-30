@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from .memory.models import Memory, now
 from .messages import MessageRecord, encoded
@@ -30,11 +31,12 @@ class StateStore:
         connection.row_factory = sqlite3.Row
         try:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, 2, 3):
                 raise ValueError("不支持的本地数据库版本，请使用对应版本程序")
             # 使用回滚日志与短事务，不产生持续增长的 WAL 文件。
             connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
             # 创建四张表：会话快照、交互记录、长期记忆、记忆和证据的关联
+            # 增加提取进度、失败退避和独立审计表
             connection.executescript("""
                 CREATE TABLE IF NOT EXISTS sessions (
                     project TEXT NOT NULL, id TEXT NOT NULL, updated TEXT NOT NULL,
@@ -52,7 +54,18 @@ class StateStore:
                     project TEXT NOT NULL, memory TEXT NOT NULL, session TEXT NOT NULL,
                     message TEXT NOT NULL, excerpt TEXT NOT NULL, availability TEXT NOT NULL,
                     PRIMARY KEY(project, memory, session, message));
-                PRAGMA user_version=1;
+                CREATE TABLE IF NOT EXISTS extraction (
+                    project TEXT NOT NULL, session TEXT NOT NULL, batch TEXT NOT NULL,
+                    sequence INTEGER NOT NULL, data TEXT NOT NULL, bytes INTEGER NOT NULL,
+                    PRIMARY KEY(project,session,batch));
+                CREATE TABLE IF NOT EXISTS memory_audit (
+                    id TEXT PRIMARY KEY, project TEXT NOT NULL, session TEXT NOT NULL,
+                    created TEXT NOT NULL, data TEXT NOT NULL, bytes INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS extraction_failures (
+                    project TEXT NOT NULL, session TEXT NOT NULL, attempts INTEGER NOT NULL,
+                    retry_at REAL NOT NULL, data TEXT NOT NULL, bytes INTEGER NOT NULL,
+                    PRIMARY KEY(project,session));
+                PRAGMA user_version=3;
             """)
             yield connection
         finally:
@@ -67,12 +80,17 @@ class StateStore:
     @staticmethod
     def _used(connection) -> int:
         return sum(connection.execute(f"SELECT COALESCE(SUM(bytes), 0) FROM {table}").fetchone()[0]
-                   for table in ("sessions", "messages", "memories"))
+                   for table in ("sessions", "messages", "memories", "extraction", "memory_audit", "extraction_failures"))
 
     @staticmethod
     def _expire_session(connection, project, sid):
         connection.execute("UPDATE memory_sources SET availability='expired' WHERE project=? AND session=?", (project, sid))
+        connection.execute("DELETE FROM extraction WHERE project=? AND session=?", (project, sid))
+        connection.execute("DELETE FROM extraction_failures WHERE project=? AND session=?", (project, sid))
         connection.execute("DELETE FROM messages WHERE project=? AND session=?", (project, sid))
+        connection.execute("UPDATE memories SET status='invalid',updated=? WHERE project=? "
+                           "AND json_extract(data,'$.scope')='session' AND json_extract(data,'$.scope_value')=?",
+                           (now(), project, sid))
         connection.execute("DELETE FROM sessions WHERE project=? AND id=?", (project, sid))
 
     def cleanup(self, protected: tuple[str, str] | None = None) -> dict:
@@ -84,8 +102,9 @@ class StateStore:
         with self._connection() as connection:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
+                connection.execute("DELETE FROM memory_audit WHERE created<?", (cutoff,))
                 stale = connection.execute(
-                    "SELECT project,id FROM memories WHERE status IN ('invalid','superseded') AND updated<?", (cutoff,)
+                    "SELECT project,id FROM memories WHERE status IN ('invalid','superseded','candidate') AND updated<?", (cutoff,)
                 ).fetchall()
                 for row in stale:
                     connection.execute("DELETE FROM memory_sources WHERE project=? AND memory=?", tuple(row))
@@ -182,38 +201,67 @@ class StateStore:
             return [MessageRecord(**json.loads(row[0])) for row in rows]
 
     def save_memory(self, memory: Memory):
-        raw = memory.to_dict()
-        sources = raw.pop("sources")
-        size = len(encoded(memory.to_dict()))
         self.cleanup()
-        with self._connection() as connection:
-            with connection:
-                connection.execute("BEGIN IMMEDIATE")
-                existing = connection.execute("SELECT data FROM memories WHERE project=? AND id=?", (memory.project_id, memory.id)).fetchone()
-                if existing and json.loads(existing[0])["revision"] >= memory.revision:
-                    raise ValueError("更新记忆需要递增修订号")
-                if memory.supersedes and not connection.execute("SELECT 1 FROM memories WHERE project=? AND id=?",
-                                                                (memory.project_id, memory.supersedes)).fetchone():
-                    raise ValueError("被替代记忆不属于当前项目或不存在")
-                if memory.supersedes:
-                    connection.execute("UPDATE memories SET status='superseded',updated=? WHERE project=? AND id=?",
-                                       (memory.updated_at, memory.project_id, memory.supersedes))
-                connection.execute("INSERT OR REPLACE INTO memories VALUES (?,?,?,?,?,?,?)",
-                                   (memory.project_id, memory.id, memory.status, memory.updated_at, memory.expires_at,
-                                    encoded(raw).decode(), size))
-                connection.execute("DELETE FROM memory_sources WHERE project=? AND memory=?", (memory.project_id, memory.id))
-                for source in sources:
-                    row = connection.execute("SELECT data FROM messages WHERE project=? AND session=? AND id=?",
-                                             (memory.project_id, source["session_id"], source["message_id"])).fetchone()
-                    availability = source["availability"]
-                    if availability != "expired":
-                        if not row:
-                            raise ValueError("来源消息不属于当前项目或不存在")
-                        availability = "truncated" if json.loads(row[0])["content_state"] == "truncated" else "available"
-                    connection.execute("INSERT INTO memory_sources VALUES (?,?,?,?,?,?)",
-                                       (memory.project_id, memory.id, source["session_id"], source["message_id"],
-                                        source["excerpt"], availability))
-                self._check_capacity(connection)
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._write_memory(connection, memory)
+            self._check_capacity(connection)
+
+    def _replacement_target(self, connection, memory, target_id):
+        """所有入口统一校验替代关系，候选和人工审核不能绕过作用域与事实键。"""
+        from .memory.extraction import normalize_key
+        row = connection.execute("SELECT data,status,updated FROM memories WHERE project=? AND id=?",
+                                 (memory.project_id, target_id)).fetchone()
+        if not row:
+            raise ValueError("被替代记忆不属于当前项目或不存在")
+        target = self._read_memory(connection, row)
+        if not memory.key or (memory.scope, memory.scope_value, normalize_key(memory.key)) != (
+                target.scope, target.scope_value, normalize_key(target.key)):
+            raise ValueError("替代关系必须属于同一作用域和事实键")
+        return target
+
+    @staticmethod
+    def _evidence_time(connection, memory):
+        times = [memory.evidence_at] if memory.evidence_at else []
+        for source in memory.sources:
+            row = connection.execute("SELECT data FROM messages WHERE project=? AND session=? AND id=?",
+                                     (memory.project_id, source.session_id, source.message_id)).fetchone()
+            if row:
+                times.append(json.loads(row[0])["created_at"])
+        return max((datetime.fromisoformat(t) for t in times), default=None)
+
+    def _write_memory(self, connection, memory):
+        """共用事务内写入，避免提取批次逐条提交。"""
+        evidence_time = self._evidence_time(connection, memory)
+        if evidence_time:
+            memory.evidence_at = evidence_time.isoformat()
+        raw = memory.to_dict()
+        size = len(encoded(raw))
+        sources = raw.pop("sources")
+        existing = connection.execute("SELECT data FROM memories WHERE project=? AND id=?", (memory.project_id, memory.id)).fetchone()
+        if existing and json.loads(existing[0])["revision"] >= memory.revision:
+            raise ValueError("更新记忆需要递增修订号")
+        if memory.supersedes:
+            self._replacement_target(connection, memory, memory.supersedes)
+        if memory.supersedes and memory.status == "active":
+            connection.execute("UPDATE memories SET status='superseded',updated=? WHERE project=? AND id=?",
+                               (memory.updated_at, memory.project_id, memory.supersedes))
+        connection.execute("INSERT OR REPLACE INTO memories VALUES (?,?,?,?,?,?,?)",
+                           (memory.project_id, memory.id, memory.status, memory.updated_at, memory.expires_at,
+                            encoded(raw).decode(), size))
+        connection.execute("DELETE FROM memory_sources WHERE project=? AND memory=?", (memory.project_id, memory.id))
+        for source in sources:
+            row = connection.execute("SELECT data FROM messages WHERE project=? AND session=? AND id=?",
+                                     (memory.project_id, source["session_id"], source["message_id"])).fetchone()
+            availability = source["availability"]
+            if availability != "expired":
+                if not row:
+                    raise ValueError("来源消息不属于当前项目或不存在")
+                availability = "truncated" if json.loads(row[0])["content_state"] == "truncated" else "available"
+            connection.execute("INSERT INTO memory_sources VALUES (?,?,?,?,?,?)",
+                               (memory.project_id, memory.id, source["session_id"], source["message_id"],
+                                source["excerpt"], availability))
+
 
     def load_memory(self, project: str, memory_id: str) -> Memory | None:
         if not self.path.exists():
@@ -254,3 +302,186 @@ class StateStore:
             with connection:
                 connection.execute("DELETE FROM memory_sources WHERE project=? AND memory=?", (project, memory_id))
                 connection.execute("DELETE FROM memories WHERE project=? AND id=?", (project, memory_id))
+
+    def extraction_progress(self, project, sid):
+        """返回连续游标及已提交的即时消息标记。"""
+        if not self.path.exists():
+            return 0, set()
+        with self._connection() as connection:
+            rows = connection.execute("SELECT batch,sequence FROM extraction WHERE project=? AND session=?",
+                                      (project, sid)).fetchall()
+        return max((r[1] for r in rows if r[0] == "cursor"), default=0), {r[0] for r in rows}
+
+    def commit_extraction(self, project, sid, batch, sequence, expected_cursor, changes, note=None):
+        """记忆变更、操作记录与进度一起提交；过时批次整体回滚。"""
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if batch != "cursor" and connection.execute(
+                "SELECT 1 FROM extraction WHERE project=? AND session=? AND batch=?", (project, sid, batch)).fetchone():
+                return
+            cursor = connection.execute(
+                "SELECT sequence FROM extraction WHERE project=? AND session=? AND batch='cursor'", (project, sid)).fetchone()
+            if (cursor[0] if cursor else 0) != expected_cursor:
+                raise ValueError("提取进度已变化，请重新处理")
+            if not connection.execute("SELECT 1 FROM sessions WHERE project=? AND id=?", (project, sid)).fetchone():
+                raise ValueError("来源会话已清理")
+            touched = set()
+            audit = []
+            for action, memory, target in changes:
+                if memory.project_id != project:
+                    raise ValueError("记忆项目不匹配")
+                # 提交前再次检查证据，防止模型处理期间来源被清理。
+                for source in memory.sources:
+                    row = connection.execute("SELECT data FROM messages WHERE project=? AND session=? AND id=?",
+                                             (project, sid, source.message_id)).fetchone()
+                    if source.session_id != sid or not row:
+                        raise ValueError("提取来源无效")
+                    record = json.loads(row[0])
+                    if record["origin"] != "interaction" or source.excerpt not in (record["message"].get("content") or ""):
+                        raise ValueError("证据不支持提取结果")
+                if target:
+                    row = connection.execute("SELECT data,status,updated FROM memories WHERE project=? AND id=?",
+                                             (project, target.id)).fetchone()
+                    current = self._read_memory(connection, row) if row else None
+                    if target.id in touched or current is None or current.to_dict() != target.to_dict():
+                        raise ValueError("目标记忆已变化或重复修改")
+                    touched.add(target.id)
+                evidence_time = self._evidence_time(connection, memory)
+                if evidence_time:
+                    memory.evidence_at = evidence_time.isoformat()
+                if target:
+                    self._replacement_target(connection, memory, target.id)
+                    target_time = self._evidence_time(connection, target) or datetime.fromisoformat(target.updated_at)
+                    if evidence_time is None or evidence_time <= target_time:
+                        # 旧批次不能推翻较新约定；保留候选并推进批次，避免永久重试。
+                        audit.append({"action": "DEFER", "target": target.id, "reason": "证据早于或无法证明晚于当前约定"})
+                        action, target = "ADD", None
+                        memory.status, memory.verification, memory.supersedes = "candidate", "unverified", None
+                # 在同一写事务中重新去重，覆盖提取期间其他会话新增的记忆。
+                from .memory.extraction import normalize_key
+                peers = connection.execute("SELECT data,status,updated FROM memories WHERE project=? "
+                                           "AND status IN ('active','candidate')", (project,)).fetchall()
+                duplicate = False
+                for peer in (self._read_memory(connection, row) for row in peers):
+                    if (peer.scope, peer.scope_value) != (memory.scope, memory.scope_value):
+                        continue
+                    if action == "ADD" and peer.content.strip() == memory.content.strip():
+                        duplicate = True
+                        break
+                    if peer.status == "active" and memory.status == "active" and memory.key and normalize_key(peer.key) == normalize_key(memory.key):
+                        if action == "ADD":
+                            memory.status, memory.verification = "candidate", "unverified"
+                        elif target and peer.id != target.id:
+                            raise ValueError("同范围出现了新的有效约定，请重新比较")
+                if duplicate:
+                    audit.append({"action": "NOOP", "reason": "已有相同记忆"})
+                    continue
+                if action == "INVALIDATE":
+                    evidence = memory.sources
+                    memory = copy.deepcopy(target)
+                    memory.sources = (memory.sources + evidence)[-20:]
+                    memory.status = "invalid"
+                    memory.revision += 1
+                    memory.updated_at = now()
+                    memory.evidence_at = evidence_time.isoformat() if evidence_time else memory.evidence_at
+                self._write_memory(connection, memory)
+                audit.append({"action": action, "memory": memory.id, "target": target.id if target else None,
+                              "before": target.to_dict() if target else None, "after": memory.to_dict()})
+            self._audit(connection, project, sid, {"batch": batch, "through": sequence, "note": note, "operations": audit})
+            connection.execute("DELETE FROM extraction_failures WHERE project=? AND session=?", (project, sid))
+            raw = encoded([])
+            connection.execute("INSERT OR REPLACE INTO extraction VALUES (?,?,?,?,?,?)",
+                               (project, sid, batch, sequence, raw.decode(), len(raw) + 256))
+            if batch == "cursor":
+                connection.execute("DELETE FROM extraction WHERE project=? AND session=? AND batch!='cursor' AND sequence<=?",
+                                   (project, sid, sequence))
+            self._check_capacity(connection)
+
+    def _audit(self, connection, project, sid, event):
+        """进度与审计分离；每项目最多保留 1000 条，清理时同时应用时间期限。"""
+        raw = encoded(event)
+        connection.execute("INSERT INTO memory_audit VALUES (?,?,?,?,?,?)",
+                           (uuid4().hex, project, sid, now(), raw.decode(), len(raw) + 256))
+        connection.execute("DELETE FROM memory_audit WHERE project=? AND id NOT IN "
+                           "(SELECT id FROM memory_audit WHERE project=? ORDER BY created DESC,id DESC LIMIT 1000)",
+                           (project, project))
+
+    def memory_events(self, project, limit=20):
+        if not self.path.exists():
+            return []
+        with self._connection() as connection:
+            return [json.loads(r[0]) for r in connection.execute(
+                "SELECT data FROM memory_audit WHERE project=? ORDER BY created DESC LIMIT ?", (project, min(limit, 100)))]
+
+    def extraction_failure(self, project, sid, error=None):
+        """持久化重试退避，重启也不会对同一失败批次反复请求模型。"""
+        import time
+        if not self.path.exists():
+            return None
+        with self._connection() as connection, connection:
+            row = connection.execute("SELECT attempts,retry_at,data FROM extraction_failures WHERE project=? AND session=?",
+                                     (project, sid)).fetchone()
+            if error is None:
+                return dict(row) if row else None
+            attempts = (row[0] if row else 0) + 1
+            detail = str(error).encode("utf-8")[:2048].decode("utf-8", errors="ignore")
+            connection.execute("INSERT OR REPLACE INTO extraction_failures VALUES (?,?,?,?,?,?)",
+                               (project, sid, attempts, time.time() + min(300, 2 ** min(attempts, 8)), detail, len(detail.encode()) + 256))
+            self._check_capacity(connection)
+
+    def review_memory(self, project, memory_id, action):
+        """显式人工审核仍检查同范围冲突；所有修改与审计共同提交。"""
+        if action not in {"confirm", "reject", "invalidate"}:
+            raise ValueError("未知审核操作")
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT data,status,updated FROM memories WHERE project=? AND id=?",
+                                     (project, memory_id)).fetchone()
+            if not row:
+                raise ValueError("当前项目中没有该记忆")
+            memory = self._read_memory(connection, row)
+            before = memory.to_dict()
+            if action == "confirm":
+                if memory.status != "candidate":
+                    raise ValueError("只能确认候选记忆")
+                rows = connection.execute("SELECT data,status,updated FROM memories WHERE project=? AND status='active'", (project,)).fetchall()
+                for other in (self._read_memory(connection, r) for r in rows):
+                    from .memory.extraction import normalize_key
+                    if memory.key and (other.scope, other.scope_value, normalize_key(other.key)) == (memory.scope, memory.scope_value, normalize_key(memory.key)):
+                        if other.id != memory.supersedes:
+                            raise ValueError("存在同范围有效约定，请先明确撤销旧约定")
+                memory.status, memory.verification = "active", "user_confirmed"
+            else:
+                memory.status = "invalid"
+            memory.revision += 1
+            memory.updated_at = now()
+            memory.evidence_at = memory.updated_at  # 人工审核是此刻明确给出的新决定。
+            self._write_memory(connection, memory)
+            self._audit(connection, project, "manual", {"action": action, "before": before, "after": memory.to_dict()})
+            self._check_capacity(connection)
+            return memory
+
+    def related_memories(self, project, candidates):
+        """逐页比较，不把全库读入内存；按事实键、主题及正文相似度选择候选。"""
+        from difflib import SequenceMatcher
+        from .memory.extraction import normalize_key
+        best = []
+        offset = 0
+        while True:
+            page = self.list_memories(project, limit=100, offset=offset)
+            for memory in page:
+                if memory.status not in {"active", "candidate"}:
+                    continue
+                score = max((
+                    4 * bool(c.key and normalize_key(c.key) == normalize_key(memory.key))
+                    + 2 * bool(c.topic and c.topic == memory.topic)
+                    + SequenceMatcher(None, c.content, memory.content).ratio()
+                    for c in candidates if c.scope == memory.scope and c.scope_value == memory.scope_value
+                ), default=0)
+                if score:
+                    best.append((score, memory.id, memory))
+            best.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            best = best[:20]
+            if len(page) < 100:
+                return [item[2] for item in best]
+            offset += len(page)

@@ -255,9 +255,9 @@ def test_mutated_source_cannot_bypass_size_limit(tmp_path):
 
 def test_superseded_memory_returns_updated_metadata(tmp_path):
     store = store_at(tmp_path)
-    old = Memory("p", "semantic", "旧事实", updated_at="2026-01-01T00:00:00+00:00")
+    old = Memory("p", "semantic", "旧事实", key="fact", status="active", updated_at="2026-01-01T00:00:00+00:00")
     store.save_memory(old)
-    replacement = Memory("p", "semantic", "新事实", supersedes=old.id)
+    replacement = Memory("p", "semantic", "新事实", key="fact", supersedes=old.id, status="active")
     store.save_memory(replacement)
     loaded = store.load_memory("p", old.id)
     assert loaded.status == "superseded"

@@ -20,6 +20,7 @@ from .context import ContextManager
 from .llm import LLM
 from .session import SessionState, _new_session_id, get_state_store, save_state
 from .memory.models import now
+from .memory.service import MemoryService
 from .messages import MessageRecord, repair_pending
 from .state_store import StorageFullError
 from .storage import project_id, project_root
@@ -48,6 +49,7 @@ class Agent:
         self.project_id = project_id(self.project_root)
         self.session_id = _new_session_id()
         self.state_store = state_store if state_store is not None else get_state_store()
+        self.memory = MemoryService(self.state_store, llm)
         self.parent_session_id = parent_session_id
         self._sequence = 0
         self._turn_id = "turn_" + uuid4().hex
@@ -170,6 +172,7 @@ class Agent:
         if self.snapshot_truncated or self.history_incomplete:
             logging.getLogger(__name__).warning("恢复的会话包含截断或不完整历史。")
         self.save()
+        self.memory.process(self.project_id, self.session_id, force=True)
 
     def _repair_history(self):
         """ 修补未知工具结果并记录恢复来源"""
@@ -205,11 +208,13 @@ class Agent:
             self._repair_history()
             raise
         finally:
-            self.save()
+            if self.save():
+                self.memory.process(self.project_id, self.session_id)
 
     def _chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None) -> str:
         """Process one user message. May involve multiple LLM/tool rounds."""
         self._record_message({"role": "user", "content": user_input})
+        self.memory.process(self.project_id, self.session_id, immediate=self._sequence)
         if self.context.maybe_compress(self.messages, self.llm):
             self.save()
 
@@ -373,10 +378,16 @@ class Agent:
                     "content": "[interrupted]",
                 }, origin="recovery")
 
+    def flush_memory(self):
+        """正常退出或重置时只补处理一个有界批次，不阻塞无限积压。"""
+        if self.messages and self.save():
+            self.memory.process(self.project_id, self.session_id, force=True)
+
     def reset(self):
         """Clear conversation history."""
         if self.messages:
             self.save()
+            self.flush_memory()
         self.messages.clear()
         self.session_id = _new_session_id()  # 重置对话后开始新的会话身份。
         self._sequence = 0

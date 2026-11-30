@@ -10,6 +10,7 @@ single unified interface. Set CORECODER_PROVIDER=litellm.
 """
 
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ class ToolCall:
 
 @dataclass
 class LLMResponse:
+    """ 模型响应结果规范处理"""
     content: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     prompt_tokens: int = 0
@@ -150,6 +152,41 @@ class LLM:
             self.total_prompt_tokens * input_rate / 1_000_000
             + self.total_completion_tokens * output_rate / 1_000_000
         )
+
+    def extract_memory(self, messages: list[dict]) -> LLMResponse:
+        """提取使用独立的有界请求，不携带工具和聊天回调，费用计入同一账本。"""
+        timeout = float(os.getenv("CORECODER_MEMORY_TIMEOUT", "15"))
+        if not 1 <= timeout <= 120:
+            raise ValueError("CORECODER_MEMORY_TIMEOUT 必须在 1 到 120 秒之间")
+        params = {
+                  "model": self.model, 
+                  "messages": messages, 
+                  "stream": False,
+                  "max_tokens": 4096, 
+                  "timeout": timeout, 
+                  "temperature": 0
+                }
+        # 沿用模型的推理模式配置，不继承工具或输出回调。
+        params.update({key: self.extra[key] for key in ("extra_body", "reasoning_effort") if key in self.extra})
+        if hasattr(self, "client"):
+            client = self.client.with_options(max_retries=0)
+            try:
+                response = client.chat.completions.create(**params)
+            except BadRequestError as exc:
+                if not _adapt_rejected_param(params, exc):
+                    raise
+                response = client.chat.completions.create(**params)
+        else:
+            response = self._call_with_retry(params, max_retries=1)
+        usage = response.usage
+        prompt = getattr(usage, "prompt_tokens", 0) or 0
+        completion = getattr(usage, "completion_tokens", 0) or 0
+        with self._usage_lock:
+            self.total_prompt_tokens += prompt
+            self.total_completion_tokens += completion
+        return LLMResponse(content=response.choices[0].message.content or "",
+                           prompt_tokens=prompt, 
+                           completion_tokens=completion)
 
     def chat(
         self,
