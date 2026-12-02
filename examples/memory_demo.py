@@ -16,14 +16,15 @@ def main():
     store = VectorStore(config, "demo-" + uuid.uuid4().hex, len(vectors[0]), embeddings.version)
     store.ensure_collection()
     try:
-        for i, (text, vector) in enumerate(zip(texts, vectors)):
-            store.upsert(str(i), text, vector)
+        for i, vector in enumerate(vectors):
+            store.upsert(str(i), vector)
         results = store.search(embeddings.embed(["如何运行测试？"])[0], limit=2)
         if not results or results[0]["payload"]["record_id"] != "0":
             raise RuntimeError("检索结果未命中测试约定")
         print("Embedding 与 Qdrant 读写检索验证通过")
         for result in results:
-            print(result["payload"]["text"])
+            # 示例正文保存在本地；正式记忆通过 memory_id 回查 SQLite。
+            print(texts[int(result["payload"]["record_id"])])
     finally:
         for i in range(len(texts)):
             store.delete(str(i))

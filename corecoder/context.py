@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import re
+import json
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -36,7 +37,7 @@ def _approx_tokens(text: str) -> int:   # 使用字符来估算token，后续应
 
 
 def estimate_tokens(messages: list[dict]) -> int:   # 估算整个消息列表
-    total = 0
+    total = 4 * len(messages)  # 为消息角色和分隔符留出估算开销。
     for m in messages:
         if m.get("content"):
             total += _approx_tokens(m["content"])
@@ -48,30 +49,39 @@ def estimate_tokens(messages: list[dict]) -> int:   # 估算整个消息列表
 class ContextManager:
     def __init__(self, max_tokens: int = 128_000):
         self.max_tokens = max_tokens
-        # layer thresholds (fraction of max_tokens)
-        self._snip_at = int(max_tokens * 0.50)    # 50% -> snip tool outputs
-        self._summarize_at = int(max_tokens * 0.70)  # 70% -> LLM summarize
-        self._collapse_at = int(max_tokens * 0.90)   # 90% -> hard collapse
 
-    def maybe_compress(self, messages: list[dict], llm: LLM | None = None) -> bool:
+    def history_budget(self, system: dict, tools: list[dict], llm=None) -> int:
+        """计算历史与记忆可共用的输入空间，包含工具定义、输出及估算误差预留。"""
+        extra = getattr(llm, "extra", {}) or {}
+        output = extra.get("max_completion_tokens", extra.get("max_tokens", 4096))
+        if type(output) is not int or output < 0:
+            raise ValueError("模型输出 token 上限必须是非负整数")
+        overhead = estimate_tokens([system]) + _approx_tokens(json.dumps(tools, ensure_ascii=False))
+        margin = max(32, min(1024, math.ceil(self.max_tokens * 0.05)))
+        return self.max_tokens - overhead - output - margin
+
+    def maybe_compress(self, messages: list[dict], llm: LLM | None = None, *,
+                       reserved_tokens=0, protect_current=False) -> bool:
         """Apply compression layers as needed. Returns True if any compression happened."""
         current = estimate_tokens(messages)
         compressed = False
+        available = max(1, self.max_tokens - reserved_tokens)
+        snip_at, summarize_at, collapse_at = (int(available * ratio) for ratio in (0.5, 0.7, 0.9))
 
         # Layer 1: snip verbose tool outputs
-        if current > self._snip_at and self._snip_tool_outputs(messages):
+        if current > snip_at and self._snip_tool_outputs(messages):
             compressed = True
             current = estimate_tokens(messages)
 
         # Layer 2: LLM-powered summarization of old turns
-        if current > self._summarize_at and len(messages) > 10 and self._summarize_old(messages, llm, keep_recent=8):
+        if current > summarize_at and len(messages) > 10 and self._summarize_old(
+                messages, llm, keep_recent=8, protect_current=protect_current):
             compressed = True
             current = estimate_tokens(messages)
 
         # Layer 3: hard collapse - last resort
-        if current > self._collapse_at and len(messages) > 4:
-            self._hard_collapse(messages, llm)
-            compressed = True
+        if current > collapse_at and len(messages) > 4:
+            compressed = self._hard_collapse(messages, llm, protect_current=protect_current) or compressed
 
         return compressed
 
@@ -103,7 +113,7 @@ class ContextManager:
         return changed
 
     @staticmethod
-    def _safe_split(messages: list[dict], keep_recent: int) -> int:
+    def _safe_split(messages: list[dict], keep_recent: int, protect_current=False) -> int:
         """Index where the kept tail should start.
         寻找安全的切分位置，防止工具调用和返回的结果被分开，要保持同在
         Walk the boundary back so a 'tool' result is never separated from the
@@ -111,6 +121,10 @@ class ContextManager:
         message has no preceding tool_calls and OpenAI-compatible APIs reject it.
         """
         split = max(0, len(messages) - keep_recent)
+        if protect_current:
+            latest_user = next((i for i in range(len(messages) - 1, -1, -1)
+                                if messages[i].get("role") == "user"), 0)
+            split = min(split, latest_user)
         while split > 0 and messages[split].get("role") == "tool":
             split -= 1
         return split
@@ -139,12 +153,14 @@ class ContextManager:
         return "", messages
 
     def _summarize_old(self, messages: list[dict], llm: LLM | None,
-                       keep_recent: int = 8) -> bool:
+                       keep_recent: int = 8, protect_current=False) -> bool:
         """Layer 2: Summarize old conversation, keep recent messages intact."""
         if len(messages) <= keep_recent:
             return False
 
-        split = self._safe_split(messages, keep_recent)
+        split = self._safe_split(messages, keep_recent, protect_current)
+        if not split:
+            return False
         old = messages[:split]
         tail = messages[split:]     # 保留原文的近期消息
 
@@ -167,9 +183,11 @@ class ContextManager:
         messages.extend(tail)   # 尾部消息添加
         return True
 
-    def _hard_collapse(self, messages: list[dict], llm: LLM | None):
+    def _hard_collapse(self, messages: list[dict], llm: LLM | None, *, protect_current=False):
         """Layer 3: Emergency compression. Keep only last 4 messages + summary."""
-        split = self._safe_split(messages, 4 if len(messages) > 4 else 2)
+        split = self._safe_split(messages, 4 if len(messages) > 4 else 2, protect_current)
+        if not split:
+            return False
         tail = messages[split:]
         prior, fresh = self._split_prior_summary(messages[:split])
         summary = self._get_summary(fresh, llm) if fresh else ""
@@ -186,6 +204,7 @@ class ContextManager:
             "content": "Context restored. Continuing from where we left off.",
         })
         messages.extend(tail)
+        return True
 
     def _get_summary(self, messages: list[dict], llm: LLM | None) -> str:
         """Generate summary via LLM or fallback to extraction."""

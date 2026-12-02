@@ -14,9 +14,11 @@ import inspect
 import copy
 import logging
 import sqlite3
+import re
+from pathlib import Path
 from uuid import uuid4
 
-from .context import ContextManager
+from .context import ContextManager, estimate_tokens
 from .llm import LLM
 from .session import SessionState, _new_session_id, get_state_store, save_state
 from .memory.models import now
@@ -25,7 +27,7 @@ from .messages import MessageRecord, repair_pending
 from .state_store import StorageFullError
 from .storage import project_id, project_root
 from .permissions import Permission
-from .prompt import PLAN_MODE_PROMPT, system_prompt
+from .prompt import MEMORY_RULES, PLAN_MODE_PROMPT, system_prompt
 from .tools import ALL_TOOLS
 from .tools.agent import AgentTool
 from .tools.base import Tool
@@ -84,7 +86,7 @@ class Agent:
 
     def _full_messages(self) -> list[dict]:
         """ 把工具模式、代办工具等信息都加入到提示词（message）中"""
-        system = self._system
+        system = self._system + "\n\n" + MEMORY_RULES
         # re-injected every round, like the task list below, so a toggle made
         # between turns takes effect on the very next request
         if self.plan_mode:
@@ -95,7 +97,48 @@ class Agent:
             rendered = self._todo.render()
             if rendered:
                 system += "\n\n# Current task list\n" + rendered
-        return [{"role": "system", "content": system}] + self.messages
+        system_message = {"role": "system", "content": system}
+        budget = self.context.history_budget(system_message, self._tool_schemas(), self.llm)
+        if budget < 0:
+            raise ValueError("系统提示、工具定义和输出预留已超出上下文预算，请调整模型配置")
+        if self.context.maybe_compress(self.messages, self.llm,
+                                       reserved_tokens=self.context.max_tokens - budget, protect_current=True):
+            self.save()
+        remaining = budget - estimate_tokens(self.messages)
+        if remaining < 0:
+            raise ValueError("当前任务和工具结果仍超出上下文预算，请缩小任务或增加上下文窗口")
+        memory = self.memory.context_message(self.project_id, self.session_id, remaining)
+        # 临时参考块不进入 self.messages；压缩、快照和后续记忆提取只处理真实历史。
+        return [system_message] + ([memory] if memory else []) + copy.deepcopy(self.messages)
+
+    def _recall_input(self, user_input):
+        """当前问题优先；简短指代补充最近用户任务，只接受明确的项目内路径。"""
+        query = user_input[:2000]
+        followup = re.compile(r"继续|接着|这个问题|刚才|上述|continue|go on|that issue", re.I)
+        if len(user_input) < 60 and followup.search(user_input):
+            for message in reversed(self.messages[:-1]):
+                text = message.get("content") or ""
+                if (message.get("role") == "user" and text
+                        and not text.startswith((self.context._SUMMARY_MARKER, self.context._COLLAPSE_MARKER))
+                        and not (len(text) < 60 and followup.search(text))):
+                    query = (query + "\n此前用户任务：" + text)[:2000]
+                    break
+        paths = []
+        root = self.project_root.resolve()
+        tokens = re.findall(r'`([^`\n]+)`|"([^"\n]+)"|\'([^\'\n]+)\'|([^\s`"\'，。；！？（）()]+)', query)
+        for match in tokens[:100]:
+            token = next(part for part in match if part).strip(",;!?，。；！？")
+            token = token.replace("\\", "/")
+            if "/" not in token or "://" in token or len(token) > 1024 or ".." in token.split("/"):
+                continue
+            try:
+                path = Path(token)
+                relative = (path if path.is_absolute() else root / path).resolve().relative_to(root).as_posix()
+                if ":" not in relative:
+                    paths.append(relative)
+            except (OSError, ValueError):
+                continue
+        return query, tuple(dict.fromkeys(paths))
 
     def _tool_schemas(self) -> list[dict]:
         """ 转化为openai的工具格式"""
@@ -156,6 +199,7 @@ class Agent:
         if state.project_id != self.project_id:
             raise ValueError("不能恢复其他项目的会话")
         state = SessionState(**state.to_dict())
+        self.memory.clear_recall()
         self.session_id = state.session_id
         self.messages = copy.deepcopy(state.working_messages)
         self._sequence = state.snapshot_sequence
@@ -193,6 +237,7 @@ class Agent:
             self._storage_failed(exc)
 
     def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None) -> str:
+        self.memory.clear_recall()
         self._turn_id = "turn_" + uuid4().hex
         self.turn_status = "running"
         try:
@@ -215,8 +260,8 @@ class Agent:
         """Process one user message. May involve multiple LLM/tool rounds."""
         self._record_message({"role": "user", "content": user_input})
         self.memory.process(self.project_id, self.session_id, immediate=self._sequence)
-        if self.context.maybe_compress(self.messages, self.llm):
-            self.save()
+        query, paths = self._recall_input(user_input)
+        self.memory.recall(self.project_id, self.session_id, query, paths=paths)
 
         for _ in range(self.max_rounds):
             resp = self.llm.chat(
@@ -264,8 +309,7 @@ class Agent:
                 self._answer_pending_tool_calls(resp.tool_calls)
                 raise
 
-            # compress if tool outputs are big
-            self.context.maybe_compress(self.messages, self.llm)
+            # 下一次组装请求时统一计算预算、压缩历史并重新校验记忆。
             self.save()
 
         self.turn_status = "round_limit"
@@ -389,6 +433,7 @@ class Agent:
             self.save()
             self.flush_memory()
         self.messages.clear()
+        self.memory.clear_recall()
         self.session_id = _new_session_id()  # 重置对话后开始新的会话身份。
         self._sequence = 0
         self._created_at = now()

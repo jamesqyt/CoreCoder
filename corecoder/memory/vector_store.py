@@ -22,6 +22,7 @@ class VectorStore:
         
         self.project_id = project_id
         self.dimension = dimension
+        self.embedding_version = embedding_version
 
         # 模型版本和维度共同决定集合，防止不同向量空间混用。
         self.collection = f"{config.collection}_{embedding_version}_{dimension}"
@@ -29,9 +30,10 @@ class VectorStore:
         self.headers = {"api-key": config.qdrant_key} if config.qdrant_key else {}  # 请求头加上api-key
 
 
-    def _request(self, method: str, suffix: str = "", body=None):
+    def _request(self, method: str, suffix: str = "", body=None, *, timeout=None):
         """ 统一校验 Qdrant 响应"""
-        response = request_json(self.url + suffix, method, body, self.headers)
+        options = {"timeout": timeout} if timeout is not None else {}
+        response = request_json(self.url + suffix, method, body, self.headers, **options)
         if response.get("status") != "ok" or "result" not in response:
             raise MemoryServiceError("Qdrant 返回了无效结果")
         return response["result"]
@@ -92,31 +94,37 @@ class VectorStore:
             ]
         }
 
-    def upsert(self, record_id: str, text: str, vector: list[float]):
-        """相同项目和记录 ID 覆盖更新，文本不允许覆盖项目字段。"""
+    def upsert(self, record_id: str, vector: list[float], *, revision: int | None = None,
+               memory_id: str | None = None, generation: str | None = None):
+        """只写入向量和定位元数据；记忆正文由 SQLite 保存并在召回时回查。"""
         self._validate_vector(vector)
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("索引文本不能为空")
+        if revision is not None and (type(revision) is not int or revision < 1):
+            raise ValueError("记忆修订号必须是正整数")
+        payload = {
+            "project_id": self.project_id,
+            "record_id": record_id,
+            "embedding_version": self.embedding_version,
+        }
+        # 缺失版本表示旧接口数据，不伪造 revision=1；召回时需回查或重建。
+        if revision is not None:
+            payload["revision"] = revision
+        if memory_id is not None or generation is not None:
+            if revision is None or not isinstance(memory_id, str) or not memory_id or not isinstance(generation, str) or not generation:
+                raise ValueError("记忆索引必须同时提供记忆 ID、修订号与索引代次")
+            payload.update(memory_id=memory_id, generation=generation)
         self._request(
             "PUT",
             "/points?wait=true",
             {"points": [{
                 "id": self._point_id(record_id), 
                 "vector": vector,
-                "payload": {
-                    "project_id": self.project_id, 
-                    "record_id": record_id, 
-                    "text": text
-                },
+                "payload": payload,
                 }]
             }
         )
 
-    def search(self, vector: list[float], limit: int = 5) -> list[dict]:
-        """ 
-        纯向量相似度查询
-        TODO:后续做精确字面匹配或混合检索，要在外层记忆服务里再拼一层过滤或融合排序逻辑
-        """
+    def search(self, vector: list[float], limit: int = 5, *, timeout=None) -> list[dict]:
+        """纯向量相似度查询；混合排序与本地事实校验由 retrieval 层负责。"""
         self._validate_vector(vector)
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("查询数量必须在 1 到 100 之间")
@@ -128,7 +136,8 @@ class VectorStore:
             "filter": self._filter(), 
             "limit": limit, 
             "with_payload": True,
-            }
+            },
+            **({"timeout": timeout} if timeout is not None else {}),
         )
         return result["points"]
 

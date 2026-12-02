@@ -1,6 +1,7 @@
 """记忆服务共用的小型 JSON 请求接口。"""
 
 import json
+import math
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -20,7 +21,9 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request_json(url: str, method: str, body=None, headers=None) -> dict:
+def request_json(url: str, method: str, body=None, headers=None, *, timeout=30) -> dict:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("请求超时必须是有限正数")
     # 网址合法性校验
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.fragment:
@@ -30,7 +33,7 @@ def request_json(url: str, method: str, body=None, headers=None) -> dict:
                       data=None if body is None else json.dumps(body).encode("utf-8"))
     
     try:
-        with build_opener(_NoRedirect()).open(request, timeout=30) as response:
+        with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
             raw = response.read(4 * 1024 * 1024 + 1)
         if len(raw) > 4 * 1024 * 1024:
             raise MemoryServiceError("记忆服务响应超过 4 MiB")

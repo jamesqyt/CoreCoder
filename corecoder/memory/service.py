@@ -12,6 +12,10 @@ import logging
 import time
 
 from .extraction import EXPLICIT, extract
+from .indexing import IndexSynchronizer
+from .retrieval import MemoryRetriever, RecallResult, applicable, normalize_paths
+from ..context import estimate_tokens
+from ..prompt import MEMORY_CONTEXT_PREFIX
 from ..messages import encoded
 
 
@@ -20,6 +24,79 @@ class MemoryService:
     def __init__(self, store, llm):
         self.store, self.llm = store, llm
         self.last_error = None
+        self.index = IndexSynchronizer(store)
+        self.retriever = MemoryRetriever(store)
+        self.clear_recall()
+
+    def clear_recall(self):
+        """仅清空运行时参考资料；新轮次、恢复和重置均不沿用旧缓存。"""
+        self.last_recall = None
+        self._recall_scope = None
+        self.recall_status = {"state": "not_requested"}
+
+    def recall(self, project, session_id, query, *, paths=(), top_k=5):
+        """统一召回入口；不写入对话记录，也不触发索引或记忆提取。"""
+        self.clear_recall()
+        self._recall_scope = (project, session_id, normalize_paths(paths))
+        started = time.monotonic()
+        try:
+            self.last_recall = self.retriever.recall(project, session_id, query, paths=paths, top_k=top_k)
+        except Exception as exc:
+            # 本地损坏、满盘等故障同样不能中断主对话；不显示可能含敏感信息的异常正文。
+            self.last_recall = RecallResult(degraded=True, reason="记忆召回失败：" + type(exc).__name__)
+        self.recall_status = {"state": "recalled", 
+                              "matched": len(self.last_recall.hits),
+                              "degraded": self.last_recall.degraded, 
+                              "reason": self.last_recall.reason,
+                              "partial": self.last_recall.partial,
+                              "elapsed_ms": round((time.monotonic() - started) * 1000)}
+        return self.last_recall
+
+    def context_message(self, project, session_id, budget):
+        """发送前回查事实并按排名装入整条记忆；不重复 Embedding，也不依赖索引重建进度。"""
+        if self._recall_scope is None or self._recall_scope[:2] != (project, session_id) or self.last_recall is None:
+            return None
+        hits = self.last_recall.hits
+        paths = self._recall_scope[2]
+        entries, selected, removed, skipped = [], [], [], []
+        message = None
+        self.recall_status.update(state="prepared", injected=[], 
+                                  invalidated=[], budget_skipped=[],
+                                  tokens=0, validation_error=None, 
+                                  degraded=self.last_recall.degraded)
+        try:
+            snapshot = self.store.recall_snapshot(project, [hit.memory.id for hit in hits])
+            for hit in hits:
+                current = snapshot.get(hit.memory.id)
+                if (not current or not applicable(current[0], project, session_id, paths)
+                        or current[0].revision != hit.memory.revision):
+                    removed.append(hit.memory.id)
+                    continue
+                memory = current[0]
+                entry = {"id": memory.id, 
+                         "revision": memory.revision, 
+                         "kind": memory.kind,
+                         "scope": memory.scope, 
+                         "scope_value": memory.scope_value, 
+                         "content": memory.content}
+                text = json.dumps([*entries, entry], ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+                candidate = {"role": "user", 
+                             "content": MEMORY_CONTEXT_PREFIX + text}
+                if estimate_tokens([candidate]) > max(0, min(budget, 1500)):
+                    skipped.append(memory.id)
+                    continue
+                entries.append(entry)
+                selected.append(memory.id)
+                message = candidate
+        except Exception as exc:
+            self.recall_status["degraded"] = True
+            self.recall_status["validation_error"] = "记忆复核失败：" + type(exc).__name__
+            return None
+        self.recall_status.update(injected=selected, 
+                                  invalidated=removed,
+                                  budget_skipped=skipped,
+                                  tokens=estimate_tokens([message]) if message else 0)
+        return message
 
     def process(self, project, sid, *, immediate=None, force=False, retry=False):
         try:
@@ -36,6 +113,9 @@ class MemoryService:
             except Exception:
                 pass  # 满盘时保留原始错误，不能让记录错误再次中断主对话。
             logging.getLogger(__name__).warning("记忆处理未完成：%s", exc)
+        finally:
+            if immediate is None:
+                self.index.sync(project)
 
     def _process(self, project, sid, immediate, force):
         """ 从会话中挑出一小撮“可以放心拿去提取记忆”的消息。"""
@@ -148,6 +228,19 @@ class MemoryService:
         """CLI 与其他界面共用的管理入口，命令行里敲 /memory ... 时走这里；不接触其他项目。"""
         parts = command.split()
         action = parts[0] if parts else "status"
+        if action == "recall-status":
+            status = self.recall_status if self._recall_scope and self._recall_scope[:2] == (project, sid) else {
+                "state": "not_requested"}
+            return json.dumps(status, ensure_ascii=False, indent=2)
+        if action == "index-status":
+            return json.dumps({**self.store.index_status(project), "last_error": self.index.last_error}, ensure_ascii=False)
+        if action == "reindex":
+            self.store.reindex(project)
+            self.index.sync(project)
+            return json.dumps(self.store.index_status(project), ensure_ascii=False)
+        if action == "index-sync":
+            self.index.sync(project)
+            return json.dumps({**self.store.index_status(project), "last_error": self.index.last_error}, ensure_ascii=False)
         if action == "status":
             cursor, _ = self.store.extraction_progress(project, sid)
             return json.dumps({"through_sequence": cursor, "failure": self.store.extraction_failure(project, sid)}, ensure_ascii=False)
@@ -162,5 +255,7 @@ class MemoryService:
             memory = self.store.load_memory(project, parts[1])
             return json.dumps(memory.to_dict() if memory else None, ensure_ascii=False, indent=2)
         if action in {"confirm", "reject", "invalidate"} and len(parts) == 2:
-            return json.dumps(self.store.review_memory(project, parts[1], action).to_dict(), ensure_ascii=False, indent=2)
-        raise ValueError("用法：/memory status|retry|history|list|show ID|confirm ID|reject ID|invalidate ID")
+            memory = self.store.review_memory(project, parts[1], action)
+            self.index.sync(project)
+            return json.dumps(memory.to_dict(), ensure_ascii=False, indent=2)
+        raise ValueError("用法：/memory recall-status|index-status|index-sync|reindex|status|retry|history|list|show ID|confirm ID|reject ID|invalidate ID")

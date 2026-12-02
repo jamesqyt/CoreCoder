@@ -12,13 +12,14 @@ from .memory.models import Memory, now
 from .messages import MessageRecord, encoded
 from .retention import RetentionPolicy
 from .session import SessionState
+from .memory.index_store import IndexStore, INDEX_SCHEMA
 
 
 class StorageFullError(RuntimeError):
     """预算耗尽，不能把未写入的数据报告为已保存。"""
 
 
-class StateStore:
+class StateStore(IndexStore):
     """ 负责真正写入 SQLite"""
     def __init__(self, path: Path, policy: RetentionPolicy | None = None):
         self.path = Path(path)
@@ -31,7 +32,7 @@ class StateStore:
         connection.row_factory = sqlite3.Row
         try:
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3):
+            if version not in (0, 1, 2, 3, 4, 5):
                 raise ValueError("不支持的本地数据库版本，请使用对应版本程序")
             # 使用回滚日志与短事务，不产生持续增长的 WAL 文件。
             connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
@@ -65,8 +66,10 @@ class StateStore:
                     project TEXT NOT NULL, session TEXT NOT NULL, attempts INTEGER NOT NULL,
                     retry_at REAL NOT NULL, data TEXT NOT NULL, bytes INTEGER NOT NULL,
                     PRIMARY KEY(project,session));
-                PRAGMA user_version=3;
+
             """)
+            if version < 5:
+                connection.executescript(INDEX_SCHEMA)
             yield connection
         finally:
             connection.close()
@@ -80,7 +83,7 @@ class StateStore:
     @staticmethod
     def _used(connection) -> int:
         return sum(connection.execute(f"SELECT COALESCE(SUM(bytes), 0) FROM {table}").fetchone()[0]
-                   for table in ("sessions", "messages", "memories", "extraction", "memory_audit", "extraction_failures"))
+                   for table in ("sessions", "messages", "memories", "extraction", "memory_audit", "extraction_failures", "index_changes", "index_entries", "index_targets"))
 
     @staticmethod
     def _expire_session(connection, project, sid):
@@ -110,6 +113,7 @@ class StateStore:
                     connection.execute("DELETE FROM memory_sources WHERE project=? AND memory=?", tuple(row))
                     connection.execute("DELETE FROM memories WHERE project=? AND id=?", tuple(row))
                 connection.execute("UPDATE memories SET status='invalid' WHERE expires IS NOT NULL AND expires<?", (now(),))
+                self.prune_index(connection)
                 rows = connection.execute("SELECT project,id,updated FROM sessions WHERE status!='running' AND pinned=0 "
                                           "ORDER BY updated").fetchall()
                 # 在写入拒绝阈值之前回收，避免永远无法到达清理阈值。
@@ -294,6 +298,36 @@ class StateStore:
                 "SELECT data,status,updated FROM memories WHERE project=? ORDER BY updated DESC,id LIMIT ? OFFSET ?",
                 (project, limit, offset)).fetchall()
             return [self._read_memory(connection, row) for row in rows]
+
+    def scan_active_memories(self, project, limit=2001):
+        """召回的有界扫描；候选阶段不逐条读取证据，最终命中再统一回查。"""
+        if not self.path.exists():
+            return
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT data,status,updated FROM memories WHERE project=? AND status='active' "
+                "AND (expires IS NULL OR julianday(expires)>julianday('now')) ORDER BY id LIMIT ?",
+                (project, limit))
+            for row in rows:
+                data = json.loads(row[0])
+                data.update(status=row[1], updated_at=row[2])
+                yield Memory.from_dict(data)
+
+    def recall_snapshot(self, project, memory_ids):
+        """在同一读事务中取得当前正文与已完成的有效索引，拒绝混用新旧状态。"""
+        ids = list(dict.fromkeys(memory_ids))
+        if not ids or not self.path.exists():
+            return {}
+        if len(ids) > 120:
+            raise ValueError("召回回查最多支持 120 条候选")
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN")
+            rows = connection.execute(
+                "SELECT data,status,updated FROM memories WHERE project=? AND id IN ("
+                + ",".join("?" for _ in ids) + ")", (project, *ids))
+            memories = {m.id: m for m in (self._read_memory(connection, r) for r in rows)}
+            indexes = self.current_indexes(connection, project, ids)
+            return {mid: (memory, indexes.get(mid)) for mid, memory in memories.items()}
 
     def delete_memory(self, project: str, memory_id: str):
         if not self.path.exists():

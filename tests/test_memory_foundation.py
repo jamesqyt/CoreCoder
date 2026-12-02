@@ -116,7 +116,7 @@ def test_vector_store_isolates_projects_and_checks_dimensions(monkeypatch):
     config = MemoryConfig(qdrant_url="https://example.com")
     a = VectorStore(config, "a", 2, "v1")
     b = VectorStore(config, "b", 2, "v1")
-    a.upsert("same", "text", [1., 2.])
+    a.upsert("same", [1., 2.])
     a.search([1., 2.])
     a.delete("same")
     assert a._point_id("same") != b._point_id("same")
@@ -143,3 +143,51 @@ def test_service_errors_do_not_leak_credentials(monkeypatch):
     with pytest.raises(MemoryServiceError) as error:
         request_json("https://example.com", "GET")
     assert "secret-key" not in str(error.value)
+
+
+@pytest.mark.parametrize("count", [2, 11])
+@pytest.mark.parametrize("known_dimension", [None, 2])
+def test_embedding_checks_dimensions_within_entire_call(monkeypatch, count, known_dimension):
+    """首次请求的同批及跨批维度错误都必须拒绝，失败不能提交维度状态。"""
+    client = EmbeddingClient(MemoryConfig(embed_model="m", embed_key="k", embed_url="https://example.com/v1"))
+    client.dimension = known_dimension
+    seen = 0
+
+    def request(url, method, body, headers):
+        nonlocal seen
+        data = []
+        for index in range(len(body["input"])):
+            seen += 1
+            data.append({"index": index, "embedding": [1.0] * (3 if seen == count else 2)})
+        return {"data": data}
+
+    monkeypatch.setattr("corecoder.memory.embeddings.request_json", request)
+    with pytest.raises(MemoryServiceError):
+        client.embed(["文本"] * count)
+    assert client.dimension == known_dimension
+    monkeypatch.setattr("corecoder.memory.embeddings.request_json",
+                        lambda *args: {"data": [{"index": 0, "embedding": [1.0, 2.0]}]})
+    assert client.embed(["重试"]) == [[1.0, 2.0]]
+    assert client.dimension == 2
+
+
+def test_vector_payload_tracks_versions_without_text(monkeypatch):
+    store = VectorStore(MemoryConfig(qdrant_url="https://example.com"), "project", 2, "embedding-v2")
+    calls = []
+    monkeypatch.setattr(store, "_request", lambda method, suffix, body: calls.append(body))
+    store.upsert("memory-id", [1.0, 2.0])
+    store.upsert("memory-id", [2.0, 1.0], revision=3)
+    old, new = [body["points"][0] for body in calls]
+    assert old["id"] == new["id"]
+    assert "revision" not in old["payload"]
+    assert "text" not in old["payload"]
+    assert new["payload"] == {"project_id": "project", "record_id": "memory-id",
+                              "embedding_version": "embedding-v2", "revision": 3}
+
+
+@pytest.mark.parametrize("revision", [0, -1, True, 1.5, "2"])
+def test_vector_rejects_invalid_revision_before_request(monkeypatch, revision):
+    store = VectorStore(MemoryConfig(qdrant_url="https://example.com"), "p", 2, "v")
+    monkeypatch.setattr(store, "_request", lambda *args: pytest.fail("无效修订号不应发出请求"))
+    with pytest.raises(ValueError, match="修订号"):
+        store.upsert("m", [1.0, 2.0], revision=revision)

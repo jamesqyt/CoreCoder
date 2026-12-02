@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import time
 
 from .config import MemoryConfig
 from .http import MemoryServiceError, request_json
@@ -26,11 +27,12 @@ class EmbeddingClient:
         value = f"openai-compatible:{self.url}:{self.config.embed_model}"
         return hashlib.sha256(value.encode()).hexdigest()[:16]  # 计算哈希值，标识是哪个模型生成的向量
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    def embed(self, texts: list[str], *, timeout=None) -> list[list[float]]:
         """ 将被切分好的文本，按单次请求最多10条发送，经过严格校验后返回对应的浮点向量列表"""
         if not isinstance(texts, list) or not texts or any(not isinstance(t, str) or not t.strip() for t in texts):
             raise ValueError("待嵌入文本必须是非空字符串列表")
         
+        deadline = time.monotonic() + timeout if timeout is not None else None
         config = self.config
         vectors: list[list[float]] = []
         expected_dim = self.dimension  # 先用局部期望维度校验，全部成功后再提交到 self.dimension
@@ -46,9 +48,15 @@ class EmbeddingClient:
             }
 
             # 构建http请求
+            options = {}
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise MemoryServiceError("Embedding 查询超时")
+                options["timeout"] = remaining
             result = request_json(
                 self.url, "POST", body, 
-                {"Authorization": f"Bearer {config.embed_key}"}
+                {"Authorization": f"Bearer {config.embed_key}"}, **options
             )
 
             try:
@@ -70,7 +78,7 @@ class EmbeddingClient:
                     ):
                         raise ValueError
                     
-                    if self.dimension is not None and len(vector) != self.dimension:
+                    if expected_dim is not None and len(vector) != expected_dim:
                         raise ValueError
                     
                     expected_dim = len(vector)    # 后续的维度要和第一条合法输出向量维度相同

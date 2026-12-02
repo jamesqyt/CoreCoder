@@ -11,6 +11,10 @@ from corecoder import session
 @pytest.fixture(autouse=True)
 def _state_isolated(tmp_path, monkeypatch):
     """自动保存不得污染真实会话，测试的容量策略也不读取用户设置。"""
+    # 自动索引测试不得读取用户的远程服务凭据。
+    monkeypatch.setattr("corecoder.memory.config._load_dotenv", lambda: None)
+    for name in ("EMBED_MODEL_NAME", "EMBED_API_KEY", "EMBED_BASE_URL", "QDRANT_URL", "QDRANT_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(session, "STATE_FILE", tmp_path / "state.sqlite3")
     monkeypatch.setattr(session, "SESSIONS_DIR", tmp_path / "legacy")
     for name in ("MESSAGE_BYTES", "SNAPSHOT_BYTES", "SESSION_BYTES", "TOTAL_BYTES", "HISTORY_DAYS"):
