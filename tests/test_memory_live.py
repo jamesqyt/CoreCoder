@@ -3,14 +3,14 @@ import os
 
 import pytest
 
-from corecoder.llm import LLM
-from corecoder.memory.models import Memory
-from corecoder.memory.service import MemoryService
-from corecoder.messages import MessageRecord
-from corecoder.session import SessionState
-from corecoder.state_store import StateStore
+from recallforge.llm import LLM
+from recallforge.memory.models import Memory
+from recallforge.memory.service import MemoryService
+from recallforge.messages import MessageRecord
+from recallforge.session import SessionState
+from recallforge.state_store import StateStore
 
-pytestmark = pytest.mark.skipif(os.getenv("CORECODER_MEMORY_LIVE") != "1", reason="本地模型提取验收需 CORECODER_MEMORY_LIVE=1")
+pytestmark = pytest.mark.skipif(os.getenv("RECALLFORGE_MEMORY_LIVE") != "1", reason="本地模型提取验收需 RECALLFORGE_MEMORY_LIVE=1")
 
 
 @pytest.mark.parametrize("text,expected", [
@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(os.getenv("CORECODER_MEMORY_LIVE") != "1", reaso
     ("帮我找 Python 官方网站。", "unchanged"),
 ])
 def test_real_memory_maintenance(tmp_path, monkeypatch, text, expected):
-    monkeypatch.setenv("CORECODER_MEMORY_TIMEOUT", "60")
+    monkeypatch.setenv("RECALLFORGE_MEMORY_TIMEOUT", "60")
     store = StateStore(tmp_path / "live.sqlite3")
     old = Memory("live", "semantic", "项目使用 conda 管理 Python 环境", status="active",
                  topic="环境", key="python.environment_manager")
@@ -31,7 +31,7 @@ def test_real_memory_maintenance(tmp_path, monkeypatch, text, expected):
     state.working_messages = [message]
     state.snapshot_sequence = 1
     store.save_session(state, [record])
-    model = LLM(os.getenv("CORECODER_MEMORY_LIVE_MODEL", "qwen3.5:4b"), "ollama",
+    model = LLM(os.getenv("RECALLFORGE_MEMORY_LIVE_MODEL", "qwen3.5:4b"), "ollama",
                 "http://127.0.0.1:11434/v1", reasoning_effort="none")
     service = MemoryService(store, model)
     service.process("live", "s", force=True)

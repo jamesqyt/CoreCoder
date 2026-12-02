@@ -1,10 +1,10 @@
 """REPL slash commands: the dispatch loop itself, driven with scripted input."""
 
-from corecoder import Agent, checkpoints
-from corecoder import session as session_module
-from corecoder.demo import ScriptedLLM
-from corecoder.llm import LLMResponse
-from corecoder.tools import edit as edit_module
+from recallforge import Agent, checkpoints
+from recallforge import session as session_module
+from recallforge.demo import ScriptedLLM
+from recallforge.llm import LLMResponse
+from recallforge.tools import edit as edit_module
 from tests.conftest import repl_with
 
 

@@ -7,15 +7,15 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from corecoder.agent import Agent
-from corecoder.demo import ScriptedLLM
-from corecoder.llm import LLMResponse, ToolCall
-from corecoder.memory.models import Memory, MemorySource
-from corecoder.messages import MessageRecord, encoded, repair_pending
-from corecoder.retention import RetentionPolicy
-from corecoder.session import SessionState, load_state, save_session
-from corecoder.state_store import StateStore, StorageFullError
-from corecoder.tools.todo import TodoWriteTool
+from recallforge.agent import Agent
+from recallforge.demo import ScriptedLLM
+from recallforge.llm import LLMResponse, ToolCall
+from recallforge.memory.models import Memory, MemorySource
+from recallforge.messages import MessageRecord, repair_pending
+from recallforge.retention import RetentionPolicy
+from recallforge.session import SessionState, load_state, save_session
+from recallforge.state_store import StateStore, StorageFullError
+from recallforge.tools.todo import TodoWriteTool
 
 
 def store_at(tmp_path, **kwargs):
@@ -184,7 +184,7 @@ def test_round_limit_is_not_success(tmp_path):
 
 
 def test_legacy_import_is_explicit_and_idempotent(tmp_path, monkeypatch):
-    from corecoder import session
+    from recallforge import session
     monkeypatch.setattr(session, "SESSIONS_DIR", tmp_path / "old")
     sid = save_session([{"role": "user", "content": "旧记录"}], "m", project="p")
     path = session.SESSIONS_DIR / f"{sid}.json"
@@ -233,7 +233,7 @@ def test_default_agents_do_not_share_session_tools(tmp_path):
 
 
 def test_legacy_import_preserves_turn_boundaries():
-    from corecoder import session
+    from recallforge import session
     sid = save_session([
         {"role": "user", "content": "第一轮"},
         {"role": "assistant", "content": "答复"},
@@ -265,7 +265,7 @@ def test_superseded_memory_returns_updated_metadata(tmp_path):
 
 
 def test_session_compatibility_reader_uses_unified_import():
-    from corecoder import session
+    from recallforge import session
     sid = session.save_session([{"role": "user", "content": "旧消息"}], "m", project="p")
     assert session.load_session(sid, "p") == ([{"role": "user", "content": "旧消息"}], "m")
     state = session.load_state(sid, "p")

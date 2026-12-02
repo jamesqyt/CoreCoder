@@ -5,11 +5,11 @@ import threading
 import time
 from types import SimpleNamespace
 
-from corecoder.agent import Agent
-from corecoder.llm import LLM
-from corecoder.permissions import Permission
-from corecoder.tools.agent import AgentTool
-from corecoder.tools.todo import TodoWriteTool
+from recallforge.agent import Agent
+from recallforge.llm import LLM
+from recallforge.permissions import Permission
+from recallforge.tools.agent import AgentTool
+from recallforge.tools.todo import TodoWriteTool
 from examples.multi_agent_demo import run_demo
 
 

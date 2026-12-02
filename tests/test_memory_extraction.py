@@ -3,12 +3,12 @@ import json
 
 import pytest
 
-from corecoder.llm import LLMResponse
-from corecoder.memory.models import Memory
-from corecoder.memory.service import MemoryService
-from corecoder.messages import MessageRecord
-from corecoder.session import SessionState
-from corecoder.state_store import StateStore
+from recallforge.llm import LLMResponse
+from recallforge.memory.models import Memory
+from recallforge.memory.service import MemoryService
+from recallforge.messages import MessageRecord
+from recallforge.session import SessionState
+from recallforge.state_store import StateStore
 
 
 class Extractor:
@@ -118,8 +118,8 @@ def test_late_conflict_rolls_back_whole_batch(tmp_path):
 
 
 def test_agent_hooks_do_not_pollute_working_messages(tmp_path):
-    from corecoder.agent import Agent
-    from corecoder.demo import ScriptedLLM
+    from recallforge.agent import Agent
+    from recallforge.demo import ScriptedLLM
     class Model(ScriptedLLM):
         extraction_calls = 0
         def extract_memory(self, messages):
@@ -149,7 +149,7 @@ def test_scoped_exception_keeps_project_rule(tmp_path):
 
 def test_extraction_request_is_bounded_and_accounted():
     from unittest.mock import Mock
-    from corecoder.llm import LLM
+    from recallforge.llm import LLM
     llm = LLM("test", "unused")
     client = Mock()
     llm.client = client
@@ -326,7 +326,7 @@ def test_public_write_and_review_reject_bad_replacement(tmp_path, wrong):
 
 @pytest.mark.parametrize("action", ["REPLACE", "INVALIDATE"])
 def test_older_evidence_cannot_override_newer_immediate_memory(tmp_path, action):
-    from corecoder.memory.models import MemorySource
+    from recallforge.memory.models import MemorySource
     store, records = setup(tmp_path, text="以后统一使用 conda", turns=2)
     newer = Memory("p", "semantic", "以后统一使用 venv", status="active", key="python.environment_manager",
                    sources=[MemorySource("s", records[1].id, records[1].message["content"])])
@@ -342,7 +342,7 @@ def test_older_evidence_cannot_override_newer_immediate_memory(tmp_path, action)
 
 
 def test_evidence_time_survives_source_cleanup(tmp_path):
-    from corecoder.memory.models import MemorySource
+    from recallforge.memory.models import MemorySource
     store, records = setup(tmp_path)
     memory = Memory("p", "semantic", "约定", key="policy", status="active",
                     sources=[MemorySource("s", records[0].id, records[0].message["content"])])

@@ -4,16 +4,13 @@ requires = ["hatchling==1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "corecoder"
-version = "0.16.0"
-description = "Minimal AI coding agent (3,678 lines of Python) inspired by Claude Code. Works with any LLM. (formerly NanoCoder)"
-readme = "README.md"
+name = "recallforge"
+version = "0.1.0"
+description = "A coding agent with persistent project memory, hybrid retrieval, and reusable experience."
+readme = "README_CN.md"
 license = "MIT"
 requires-python = ">=3.10"
-authors = [
-    { name = "Yufeng He", email = "40085740+he-yufeng@users.noreply.github.com" },
-]
-keywords = ["ai", "agent", "coding", "cli", "llm", "claude-code"]
+keywords = ["ai", "agent", "coding", "cli", "memory", "rag", "qdrant"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
@@ -36,20 +33,19 @@ dependencies = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["corecoder"]
+packages = ["recallforge"]
 
 [project.optional-dependencies]
 litellm = ["litellm>=1.60.0,<2.0.0"]
 dev = ["pytest>=7.0", "ruff>=0.9.0"]
 
 [project.scripts]
-corecoder = "corecoder.cli:main"
-
-[project.urls]
-Homepage = "https://github.com/he-yufeng/CoreCoder"
-Repository = "https://github.com/he-yufeng/CoreCoder"
-Issues = "https://github.com/he-yufeng/CoreCoder/issues"
+recallforge = "recallforge.cli:main"
 
 [tool.ruff]
 line-length = 130
 target-version = "py310"
+
+[tool.ruff.lint]
+# 固定原有基础检查范围，避免 Ruff 升级隐式改变项目的风格规则。
+select = ["E4", "E7", "E9", "F"]

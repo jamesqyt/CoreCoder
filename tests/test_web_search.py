@@ -10,12 +10,12 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
-from corecoder.agent import Agent
-from corecoder.llm import LLMResponse, ToolCall
-from corecoder.permissions import Permission
-from corecoder.tools import ALL_TOOLS
-from corecoder.tools import searchTool as search_module
-from corecoder.tools.searchTool import WebSearchTool
+from recallforge.agent import Agent
+from recallforge.llm import LLMResponse, ToolCall
+from recallforge.permissions import Permission
+from recallforge.tools import ALL_TOOLS
+from recallforge.tools import searchTool as search_module
+from recallforge.tools.searchTool import WebSearchTool
 
 
 class WebSearchTests(unittest.TestCase):
@@ -89,7 +89,7 @@ class WebSearchTests(unittest.TestCase):
         self.assertEqual(tool._setup_backends(), {"tavily": "explicit", "serpapi": "serp-env"})
 
     def test_real_dotenv_after_construction(self):
-        from corecoder.config import _load_dotenv
+        from recallforge.config import _load_dotenv
 
         tool = WebSearchTool()
         # Keep all temporary files on the repository drive.

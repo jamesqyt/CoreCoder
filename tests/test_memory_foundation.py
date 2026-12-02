@@ -4,12 +4,12 @@ import json
 
 import pytest
 
-from corecoder import session
-from corecoder.memory.config import MemoryConfig
-from corecoder.memory.embeddings import EmbeddingClient
-from corecoder.memory.http import MemoryServiceError
-from corecoder.memory.vector_store import VectorStore
-from corecoder.storage import data_dir, project_id, project_root
+from recallforge import session
+from recallforge.memory.config import MemoryConfig
+from recallforge.memory.embeddings import EmbeddingClient
+from recallforge.memory.http import MemoryServiceError
+from recallforge.memory.vector_store import VectorStore
+from recallforge.storage import data_dir, project_id, project_root
 
 
 def test_project_identity_and_data_directory(tmp_path, monkeypatch):
@@ -19,14 +19,14 @@ def test_project_identity_and_data_directory(tmp_path, monkeypatch):
     child = root / "src"
     child.mkdir()
     monkeypatch.chdir(child)
-    monkeypatch.setattr("corecoder.storage._load_dotenv", lambda: None)
-    monkeypatch.delenv("CORECODER_DATA_DIR", raising=False)
+    monkeypatch.setattr("recallforge.storage._load_dotenv", lambda: None)
+    monkeypatch.delenv("RECALLFORGE_DATA_DIR", raising=False)
     assert project_root() == root
     assert project_id(child) == project_id(root)
     assert project_id(tmp_path) != project_id(root)
-    assert data_dir() == root / ".corecoder-data"
+    assert data_dir() == root / ".recallforge-data"
     assert not data_dir().exists()
-    monkeypatch.setenv("CORECODER_DATA_DIR", "data")
+    monkeypatch.setenv("RECALLFORGE_DATA_DIR", "data")
     assert data_dir() == root / "data"
 
 
@@ -43,7 +43,7 @@ def test_session_identity_and_project_guard(tmp_path, monkeypatch):
 
 
 def test_memory_config_reads_independent_credentials(monkeypatch):
-    monkeypatch.setattr("corecoder.memory.config._load_dotenv", lambda: None)
+    monkeypatch.setattr("recallforge.memory.config._load_dotenv", lambda: None)
     monkeypatch.setenv("EMBED_MODEL_TYPE", "dashscope")
     monkeypatch.setenv("EMBED_MODEL_NAME", "text-embedding-v4")
     monkeypatch.setenv("EMBED_API_KEY", "embedding-key")
@@ -56,7 +56,7 @@ def test_memory_config_reads_independent_credentials(monkeypatch):
 
 
 def test_agent_reset_starts_new_session():
-    from corecoder.agent import Agent
+    from recallforge.agent import Agent
     agent = Agent(llm=None, tools=[])
     original = agent.session_id
     project = agent.project_id
@@ -80,7 +80,7 @@ def test_embedding_batch_order_and_protocol(monkeypatch, url):
         batch = body["input"]
         items = [{"index": i, "embedding": [float(i), 1.0]} for i in reversed(range(len(batch)))]
         return {"data": items}
-    monkeypatch.setattr("corecoder.memory.embeddings.request_json", request)
+    monkeypatch.setattr("recallforge.memory.embeddings.request_json", request)
     client = EmbeddingClient(config)
     vectors = client.embed(["文本"] * 11)
     assert len(calls) == 2
@@ -101,7 +101,7 @@ def test_embedding_version_uses_normalized_endpoint():
 def test_embedding_rejects_invalid_vector(monkeypatch, vector):
     client = EmbeddingClient(MemoryConfig(embed_model="m", embed_key="k", embed_url="https://example.com/v1"))
     client.dimension = 2
-    monkeypatch.setattr("corecoder.memory.embeddings.request_json",
+    monkeypatch.setattr("recallforge.memory.embeddings.request_json",
                         lambda *args: {"data": [{"index": 0, "embedding": vector}]})
     with pytest.raises(MemoryServiceError):
         client.embed(["text"])
@@ -112,7 +112,7 @@ def test_vector_store_isolates_projects_and_checks_dimensions(monkeypatch):
     def request(url, method, body, headers):
         calls.append((url, method, body))
         return {"status": "ok", "result": {"points": []}}
-    monkeypatch.setattr("corecoder.memory.vector_store.request_json", request)
+    monkeypatch.setattr("recallforge.memory.vector_store.request_json", request)
     config = MemoryConfig(qdrant_url="https://example.com")
     a = VectorStore(config, "a", 2, "v1")
     b = VectorStore(config, "b", 2, "v1")
@@ -135,11 +135,11 @@ def test_existing_collection_must_match(monkeypatch):
 
 
 def test_service_errors_do_not_leak_credentials(monkeypatch):
-    from corecoder.memory.http import request_json
+    from recallforge.memory.http import request_json
     class BrokenOpener:
         def open(self, *args, **kwargs):
             raise OSError("secret-key")
-    monkeypatch.setattr("corecoder.memory.http.build_opener", lambda *a: BrokenOpener())
+    monkeypatch.setattr("recallforge.memory.http.build_opener", lambda *a: BrokenOpener())
     with pytest.raises(MemoryServiceError) as error:
         request_json("https://example.com", "GET")
     assert "secret-key" not in str(error.value)
@@ -161,11 +161,11 @@ def test_embedding_checks_dimensions_within_entire_call(monkeypatch, count, know
             data.append({"index": index, "embedding": [1.0] * (3 if seen == count else 2)})
         return {"data": data}
 
-    monkeypatch.setattr("corecoder.memory.embeddings.request_json", request)
+    monkeypatch.setattr("recallforge.memory.embeddings.request_json", request)
     with pytest.raises(MemoryServiceError):
         client.embed(["文本"] * count)
     assert client.dimension == known_dimension
-    monkeypatch.setattr("corecoder.memory.embeddings.request_json",
+    monkeypatch.setattr("recallforge.memory.embeddings.request_json",
                         lambda *args: {"data": [{"index": 0, "embedding": [1.0, 2.0]}]})
     assert client.embed(["重试"]) == [[1.0, 2.0]]
     assert client.dimension == 2

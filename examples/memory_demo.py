@@ -2,9 +2,9 @@
 
 import uuid
 
-from corecoder.memory.config import MemoryConfig
-from corecoder.memory.embeddings import EmbeddingClient
-from corecoder.memory.vector_store import VectorStore
+from recallforge.memory.config import MemoryConfig
+from recallforge.memory.embeddings import EmbeddingClient
+from recallforge.memory.vector_store import VectorStore
 
 
 def main():

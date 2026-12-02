@@ -1,6 +1,6 @@
 """Rolling summary: compress the delta, not the summary of a summary."""
 
-from corecoder.context import ContextManager
+from recallforge.context import ContextManager
 
 
 class RecordingLLM:

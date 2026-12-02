@@ -3,14 +3,14 @@
 import copy
 import pytest
 
-from corecoder.memory.config import MemoryConfig
-from corecoder.memory.http import MemoryServiceError
-from corecoder.memory.indexing import IndexSynchronizer
-from corecoder.memory.models import Memory
-from corecoder.memory.retrieval import MemoryRetriever, query_terms
-from corecoder.memory.service import MemoryService
-from corecoder.memory.vector_store import VectorStore
-from corecoder.state_store import StateStore
+from recallforge.memory.config import MemoryConfig
+from recallforge.memory.http import MemoryServiceError
+from recallforge.memory.indexing import IndexSynchronizer
+from recallforge.memory.models import Memory
+from recallforge.memory.retrieval import MemoryRetriever, query_terms
+from recallforge.memory.service import MemoryService
+from recallforge.memory.vector_store import VectorStore
+from recallforge.state_store import StateStore
 
 
 class Embedding:
@@ -104,7 +104,7 @@ def test_empty_and_unrelated_results(setup_recall):
 def test_keyword_chinese_filename_and_code(setup_recall):
     _, retriever, embedding, _, _, _, add = setup_recall
     chinese = add("创建虚拟环境后再安装依赖", status="active")
-    filename = add("连接失败时重试 E10053", status="active", related_files=["corecoder/tools/searchTool.py"])
+    filename = add("连接失败时重试 E10053", status="active", related_files=["recallforge/tools/searchTool.py"])
     embedding.fail = True
     assert retriever.recall("p", "s", "如何创建虚拟环境").hits[0].memory.id == chinese.id
     assert retriever.recall("p", "s", "调整 searchTool.py").hits[0].memory.id == filename.id
@@ -124,7 +124,8 @@ def test_scope_status_and_project_are_hard_filters(setup_recall):
     add("venv superseded", status="superseded")
     add("venv expired", status="active", expires_at="2000-01-01T00:00:00+00:00")
     add("venv other project", status="active", project_id="other")
-    ids = lambda result: {hit.memory.id for hit in result.hits}
+    def ids(result):
+        return {hit.memory.id for hit in result.hits}
     assert ids(retriever.recall("p", "s", "venv", top_k=20)) == {project.id, own_session.id}
     assert ids(retriever.recall("p", "s", "venv", paths=["src\\api\\client.py"], top_k=20)) == {
         project.id, path.id, own_session.id}
@@ -191,7 +192,7 @@ def test_deadline_not_reset_between_embedding_and_search(setup_recall, monkeypat
     _, retriever, embedding, _, _, searches, add = setup_recall
     add("venv", status="active")
     clock = [0.]
-    monkeypatch.setattr("corecoder.memory.retrieval.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("recallforge.memory.retrieval.time.monotonic", lambda: clock[0])
     original = embedding.embed
     def slow(texts, *, timeout=None):
         clock[0] += 6
@@ -250,14 +251,14 @@ def test_recall_does_not_persist_messages_or_tasks(setup_recall):
 
 
 def test_real_clients_forward_query_timeout(monkeypatch):
-    from corecoder.memory.embeddings import EmbeddingClient
+    from recallforge.memory.embeddings import EmbeddingClient
     calls = []
     def request(url, method, body, headers, *, timeout):
         calls.append(timeout)
         return {"data": [{"index": 0, "embedding": [1., 0.]}]} if url.endswith("embeddings") else {
             "status": "ok", "result": {"points": []}}
-    monkeypatch.setattr("corecoder.memory.embeddings.request_json", request)
-    monkeypatch.setattr("corecoder.memory.vector_store.request_json", request)
+    monkeypatch.setattr("recallforge.memory.embeddings.request_json", request)
+    monkeypatch.setattr("recallforge.memory.vector_store.request_json", request)
     config = MemoryConfig(embed_model="m", embed_key="k", embed_url="http://embed/v1", qdrant_url="http://qdrant")
     client = EmbeddingClient(config)
     values = client.embed(["test"], timeout=2)[0]

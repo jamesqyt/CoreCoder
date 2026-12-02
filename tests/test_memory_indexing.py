@@ -2,10 +2,10 @@
 
 import pytest
 
-from corecoder.memory.config import MemoryConfig
-from corecoder.memory.indexing import IndexSynchronizer
-from corecoder.memory.models import Memory
-from corecoder.state_store import StateStore
+from recallforge.memory.config import MemoryConfig
+from recallforge.memory.indexing import IndexSynchronizer
+from recallforge.memory.models import Memory
+from recallforge.state_store import StateStore
 
 
 class Embedding:
@@ -156,7 +156,7 @@ def test_rebuild_and_model_switch_back_use_new_points(setup_index):
 
 
 def test_expired_session_invalidates_remote_memory(setup_index):
-    from corecoder.session import SessionState
+    from recallforge.session import SessionState
     store, remote, _, sync = setup_index
     store.save_session(SessionState("s", "p", "m"))
     store.save_memory(Memory("p", "semantic", "temporary", status="active", scope="session", scope_value="s"))
@@ -202,8 +202,8 @@ def test_real_clients_share_versioned_payload_and_delete(tmp_path, monkeypatch):
         if method == "GET":
             return {"status": "ok", "result": {"config": {"params": {"vectors": {"size": 2, "distance": "Cosine"}}}}}
         return {"status": "ok", "result": {}}
-    monkeypatch.setattr("corecoder.memory.embeddings.request_json", request)
-    monkeypatch.setattr("corecoder.memory.vector_store.request_json", request)
+    monkeypatch.setattr("recallforge.memory.embeddings.request_json", request)
+    monkeypatch.setattr("recallforge.memory.vector_store.request_json", request)
     store = StateStore(tmp_path / "transport.sqlite3")
     config = MemoryConfig(embed_model="m", embed_key="k", embed_url="http://embedding/v1", qdrant_url="http://qdrant")
     sync = IndexSynchronizer(store, config)
@@ -223,7 +223,7 @@ def test_real_clients_share_versioned_payload_and_delete(tmp_path, monkeypatch):
 
 
 def test_process_hook_and_management_commands(setup_index):
-    from corecoder.memory.service import MemoryService
+    from recallforge.memory.service import MemoryService
     store, remote, _, sync = setup_index
     store.save_memory(Memory("p", "semantic", "text", status="active"))
     service = MemoryService(store, None)
@@ -305,7 +305,7 @@ def test_lock_is_cross_process_and_released_on_process_exit(setup_index):
     store, _, _, _ = setup_index
     store.save_memory(Memory("p", "semantic", "test"))
     script = (
-        "import sys,os; from corecoder.state_store import StateStore; "
+        "import sys,os; from recallforge.state_store import StateStore; "
         "s=StateStore(sys.argv[1]); lock=s.index_lock(); "
         "acquired=lock.__enter__(); print(int(acquired),flush=True); os._exit(0)"
     )

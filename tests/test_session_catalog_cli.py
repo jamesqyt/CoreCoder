@@ -2,7 +2,7 @@ import sys
 
 import pytest
 
-from corecoder import cli, session
+from recallforge import cli, session
 
 
 @pytest.fixture
@@ -24,7 +24,7 @@ def test_list_sessions_offline(isolated_sessions, monkeypatch, capsys):
     ], "research-model")
     path = isolated_sessions / f"{sid}.json"
     before = path.read_bytes()
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions"])
+    monkeypatch.setattr(sys, "argv", ["recallforge", "--list-sessions"])
 
     cli.main()
 
@@ -40,7 +40,7 @@ def test_list_sessions_skips_non_object_record(isolated_sessions, monkeypatch, c
     sid = session.save_session([{"role": "user", "content": "keep this"}], "m")
     unreadable = isolated_sessions / "zz_not_a_session.json"
     unreadable.write_text("[]", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions"])
+    monkeypatch.setattr(sys, "argv", ["recallforge", "--list-sessions"])
 
     cli.main()
 
@@ -51,7 +51,7 @@ def test_list_sessions_skips_non_object_record(isolated_sessions, monkeypatch, c
 
 
 def test_list_sessions_empty_is_read_only(isolated_sessions, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions"])
+    monkeypatch.setattr(sys, "argv", ["recallforge", "--list-sessions"])
 
     cli.main()
 
@@ -61,7 +61,7 @@ def test_list_sessions_empty_is_read_only(isolated_sessions, monkeypatch, capsys
 
 @pytest.mark.parametrize("other", [["--resume", "old-id"], ["--prompt", "hello"], ["--demo"]])
 def test_list_sessions_cannot_start_another_mode(other, isolated_sessions, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["corecoder", "--list-sessions", *other])
+    monkeypatch.setattr(sys, "argv", ["recallforge", "--list-sessions", *other])
 
     with pytest.raises(SystemExit) as error:
         cli.main()

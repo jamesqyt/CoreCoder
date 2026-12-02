@@ -1,8 +1,8 @@
-name: Publish to PyPI
+name: Publish to PyPI (configure trusted publishing first)
 
 on:
-  release:
-    types: [published]
+  # 新仓库需先在 PyPI 配置自己的可信发布者；创建 release 不会自动发布。
+  workflow_dispatch:
 
 permissions:
   id-token: write

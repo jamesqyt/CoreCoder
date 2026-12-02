@@ -2,12 +2,12 @@
 
 Skipped by default. Run it with a real key (OpenRouter works out of the box):
 
-    CORECODER_LIVE_SMOKE=1 \
+    RECALLFORGE_LIVE_SMOKE=1 \
     OPENAI_API_KEY=sk-or-... \
     OPENAI_BASE_URL=https://openrouter.ai/api/v1 \
     pytest tests/test_live_smoke.py -v
 
-Override the model with CORECODER_SMOKE_MODEL (pick something cheap).
+Override the model with RECALLFORGE_SMOKE_MODEL (pick something cheap).
 The point is not coverage — the unit suite has that. It is proof that the
 whole loop (stream, tool call, tool result, final answer) works against a
 live OpenAI-compatible endpoint.
@@ -18,12 +18,12 @@ from pathlib import Path
 
 import pytest
 
-from corecoder.agent import Agent
-from corecoder.llm import LLM
+from recallforge.agent import Agent
+from recallforge.llm import LLM
 
 pytestmark = pytest.mark.skipif(
-    not os.environ.get("CORECODER_LIVE_SMOKE"),
-    reason="live smoke is opt-in: set CORECODER_LIVE_SMOKE=1 with a real API key",
+    not os.environ.get("RECALLFORGE_LIVE_SMOKE"),
+    reason="live smoke is opt-in: set RECALLFORGE_LIVE_SMOKE=1 with a real API key",
 )
 
 MAGIC = "saffron-kettledrum-42"
@@ -34,7 +34,7 @@ def test_agent_reads_a_file_and_answers(tmp_path: Path) -> None:
     fixture.write_text(f"The magic phrase is {MAGIC}.\n")
 
     llm = LLM(
-        model=os.environ.get("CORECODER_SMOKE_MODEL", "openai/gpt-4.1-mini"),
+        model=os.environ.get("RECALLFORGE_SMOKE_MODEL", "openai/gpt-4.1-mini"),
         api_key=os.environ["OPENAI_API_KEY"],
         base_url=os.environ.get("OPENAI_BASE_URL") or None,
         timeout=90,

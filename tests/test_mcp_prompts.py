@@ -5,11 +5,11 @@ import json
 
 import pytest
 
-from corecoder.agent import Agent
-from corecoder.demo import ScriptedLLM
-from corecoder.llm import LLMResponse, ToolCall
-from corecoder.mcp import MCPError, load_mcp_tools
-from corecoder.permissions import Permission
+from recallforge.agent import Agent
+from recallforge.demo import ScriptedLLM
+from recallforge.llm import LLMResponse, ToolCall
+from recallforge.mcp import MCPError, load_mcp_tools
+from recallforge.permissions import Permission
 from tests.test_mcp_resources import resource_config  # noqa: F401
 
 

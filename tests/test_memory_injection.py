@@ -5,16 +5,16 @@ import json
 
 import pytest
 
-from corecoder.agent import Agent
-from corecoder.context import ContextManager, estimate_tokens
-from corecoder.demo import ScriptedLLM
-from corecoder.llm import LLMResponse, ToolCall
-from corecoder.memory.models import Memory
-from corecoder.memory.retrieval import RecallHit, RecallResult
-from corecoder.prompt import MEMORY_CONTEXT_PREFIX
-from corecoder.state_store import StateStore
-from corecoder.tools.agent import AgentTool
-from corecoder.tools.base import Tool
+from recallforge.agent import Agent
+from recallforge.context import ContextManager, estimate_tokens
+from recallforge.demo import ScriptedLLM
+from recallforge.llm import LLMResponse, ToolCall
+from recallforge.memory.models import Memory
+from recallforge.memory.retrieval import RecallHit, RecallResult
+from recallforge.prompt import MEMORY_CONTEXT_PREFIX
+from recallforge.state_store import StateStore
+from recallforge.tools.agent import AgentTool
+from recallforge.tools.base import Tool
 from tests.conftest import repl_with
 
 
@@ -182,14 +182,14 @@ def test_reset_restore_and_new_session_recall(setup_agent):
 def test_query_followup_and_explicit_project_paths(setup_agent):
     _, create = setup_agent
     agent = create()
-    original = "修复 `corecoder/tools/searchTool.py` 的超时问题"
+    original = "修复 `recallforge/tools/searchTool.py` 的超时问题"
     agent.messages = [{"role": "user", "content": original}, {"role": "assistant", "content": "分析"},
                       {"role": "user", "content": "继续"}]
     query, paths = agent._recall_input("继续")
-    assert original in query and paths == ("corecoder/tools/searchTool.py",)
-    absolute = agent.project_root / "corecoder" / "agent.py"
+    assert original in query and paths == ("recallforge/tools/searchTool.py",)
+    absolute = agent.project_root / "recallforge" / "agent.py"
     query, paths = agent._recall_input(f'分析 "{absolute}" 以及 ../outside.py https://example.com/a')
-    assert paths == ("corecoder/agent.py",)
+    assert paths == ("recallforge/agent.py",)
     assert agent._recall_input("分析 searchTool.py")[1] == ()
     assert original not in agent._recall_input("如何运行测试？")[0]
     assert len(agent._recall_input("x" * 3000)[0]) == 2000
@@ -198,10 +198,10 @@ def test_query_followup_and_explicit_project_paths(setup_agent):
 def test_path_memory_is_only_injected_for_explicit_scope(setup_agent):
     _, create = setup_agent
     agent = create([LLMResponse(content="完成"), LLMResponse(content="完成")])
-    memory = seed(agent, scope="path", scope_value="corecoder/tools")
+    memory = seed(agent, scope="path", scope_value="recallforge/tools")
     agent.chat("检查 venv")
     assert not memory_block(agent.llm.requests[-1])
-    agent.chat("检查 corecoder/tools/searchTool.py 的 venv 设置")
+    agent.chat("检查 recallforge/tools/searchTool.py 的 venv 设置")
     assert memory_block(agent.llm.requests[-1])[0]["id"] == memory.id
 
 

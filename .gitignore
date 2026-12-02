@@ -11,9 +11,11 @@ build/
 venv/
 .mypy_cache/
 .ruff_cache/
-.corecoder_history
+.*_history
 .DS_Store
 .pytest_cache/
 .tmp/
-.corecoder-data/
-*.md
+.*-data/
+.env.*
+!.env.example
+problem.md

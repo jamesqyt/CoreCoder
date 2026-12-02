@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="340" viewBox="0 0 1120 340" fill="none" role="img" aria-labelledby="title desc">
+  <title id="title">RecallForge 项目长期记忆工作流</title>
+  <desc id="desc">流程示意：模型与工具完成任务，从交互中形成有来源的 SQLite 记忆，通过 Embedding、Qdrant 和关键词检索相关内容，再作为跨会话参考加入下一次任务。</desc>
+  <defs>
+    <linearGradient id="surface" x1="0" y1="0" x2="1120" y2="340" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#111B25"/>
+      <stop offset="1" stop-color="#0D1117"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="6" markerHeight="8" refX="5" refY="4" orient="auto">
+      <path d="M1 1L4 4L1 7" stroke="#648394" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1119" height="339" rx="18" fill="url(#surface)" stroke="#293743"/>
+  <g font-family="'Segoe UI', 'Microsoft YaHei', 'PingFang SC', sans-serif">
+    <circle cx="38" cy="40" r="5" fill="#6EE7C2"/>
+    <text x="54" y="45" fill="#9AB0C2" font-size="12" font-weight="600" letter-spacing="2">PROJECT MEMORY LOOP</text>
+    <text x="32" y="88" fill="#E6EDF3" font-size="28" font-weight="600">把项目约定，带到下一次任务。</text>
+    <text x="1088" y="86" text-anchor="end" fill="#6EE7C2" font-size="17" font-weight="600" letter-spacing="0.5">RecallForge</text>
+
+    <g transform="translate(32 122)">
+      <rect x="0.5" y="0.5" width="239" height="155" rx="12" fill="#111A24" stroke="#2C404D"/>
+      <text x="22" y="30" fill="#6EE7C2" font-size="11" font-weight="600" letter-spacing="1.5">01 / EXECUTE</text>
+      <g transform="translate(194 20)" stroke="#6EE7C2" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M7 1L1 7L7 13M15 1L21 7L15 13"/>
+      </g>
+      <text x="22" y="64" fill="#E6EDF3" font-size="22" font-weight="650" letter-spacing="0.4">TASK</text>
+      <text x="22" y="94" fill="#BDCBD6" font-size="16">模型与工具循环</text>
+      <text x="22" y="127" fill="#7F96A8" font-size="13">读取 · 修改 · 验证</text>
+    </g>
+
+    <path d="M280 200H295" stroke="#648394" stroke-width="1.5" stroke-linecap="round" marker-end="url(#arrow)"/>
+
+    <g transform="translate(304 122)">
+      <rect x="0.5" y="0.5" width="239" height="155" rx="12" fill="#111A24" stroke="#2C404D"/>
+      <text x="22" y="30" fill="#6EE7C2" font-size="11" font-weight="600" letter-spacing="1.5">02 / REMEMBER</text>
+      <g transform="translate(195 18)" stroke="#6EE7C2" stroke-width="1.5">
+        <ellipse cx="10" cy="4" rx="9" ry="3.5"/>
+        <path d="M1 4V15C1 17 5 18.5 10 18.5S19 17 19 15V4M1 9.5C1 11.5 5 13 10 13S19 11.5 19 9.5"/>
+      </g>
+      <text x="22" y="64" fill="#E6EDF3" font-size="22" font-weight="650" letter-spacing="0.4">MEMORY</text>
+      <text x="22" y="94" fill="#BDCBD6" font-size="16">有来源的项目记忆</text>
+      <text x="22" y="127" fill="#7F96A8" font-size="13">SQLite · 证据 · 作用域</text>
+    </g>
+
+    <path d="M552 200H567" stroke="#648394" stroke-width="1.5" stroke-linecap="round" marker-end="url(#arrow)"/>
+
+    <g transform="translate(576 122)">
+      <rect x="0.5" y="0.5" width="239" height="155" rx="12" fill="#111A24" stroke="#2C404D"/>
+      <text x="22" y="30" fill="#7DBBFF" font-size="11" font-weight="600" letter-spacing="1.5">03 / RETRIEVE</text>
+      <g transform="translate(194 18)" stroke="#7DBBFF" stroke-width="1.5" stroke-linecap="round">
+        <circle cx="8" cy="8" r="7"/>
+        <path d="M13.5 13.5L20 20"/>
+      </g>
+      <text x="22" y="64" fill="#E6EDF3" font-size="22" font-weight="650" letter-spacing="0.4">RETRIEVAL</text>
+      <text x="22" y="94" fill="#BDCBD6" font-size="16">向量与关键词混合检索</text>
+      <text x="22" y="127" fill="#7F96A8" font-size="13">Embedding · Qdrant · Top-K</text>
+    </g>
+
+    <path d="M824 200H839" stroke="#648394" stroke-width="1.5" stroke-linecap="round" marker-end="url(#arrow)"/>
+
+    <g transform="translate(848 122)">
+      <rect x="0.5" y="0.5" width="239" height="155" rx="12" fill="#111A24" stroke="#2C404D"/>
+      <text x="22" y="30" fill="#7DBBFF" font-size="11" font-weight="600" letter-spacing="1.5">04 / CONTINUE</text>
+      <g transform="translate(194 19)" stroke="#7DBBFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M2 6A8 8 0 0 1 16 3L19 6M19 1V6H14M19 13A8 8 0 0 1 5 16L2 13M2 18V13H7"/>
+      </g>
+      <text x="22" y="64" fill="#E6EDF3" font-size="22" font-weight="650" letter-spacing="0.4">REUSE</text>
+      <text x="22" y="94" fill="#BDCBD6" font-size="16">跨会话参考与经验复用</text>
+      <text x="22" y="127" fill="#7F96A8" font-size="13">有效性复核 · 上下文预算</text>
+    </g>
+
+    <text x="32" y="315" fill="#7F96A8" font-size="13">SQLite 管理事实</text>
+    <circle cx="157" cy="310" r="2" fill="#3D586B"/>
+    <text x="174" y="315" fill="#7F96A8" font-size="13">Qdrant 提供检索</text>
+    <circle cx="297" cy="310" r="2" fill="#3D586B"/>
+    <text x="314" y="315" fill="#7F96A8" font-size="13">当前任务决定如何使用</text>
+    <text x="1088" y="315" text-anchor="end" fill="#60798B" font-size="12">工作流示意</text>
+  </g>
+</svg>
