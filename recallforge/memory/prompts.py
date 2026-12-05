@@ -1,0 +1,47 @@
+"""记忆提取与维护复核协议；与执行校验分开维护。"""
+
+
+EXTRACT_INSTRUCTIONS = (
+    "顶层 intent 必填，从 memory、recall、task、mixed、conversation 中选择一个。"
+    "memory=仅陈述或维护可复用事实，recall=查询历史记忆，task=需要操作文件、搜索或执行的任务，"
+    "mixed=同时包含任务与记忆声明，conversation=其他聊天。依据完整语义判断，不依赖特定词语。"
+    "items 数组存放至多 8 条原子事实，每项包含 kind(semantic/episodic/procedural),content,"
+    "subject,attribute,cardinality(single/multiple),assertion(asserted/uncertain),"
+    "scope(project/path/session),scope_value,topic,sources([{message_id,excerpt}])。"
+    "主体是属性的拥有者，不是属性值。同一消息的独立维护事项必须拆开；撤销保留被撤销的取值作为事项，不要丢弃或误当作新增。"
+    "subject 只能是 speaker（当前操作者）、project（当前工作项目及其称呼，不另建实体）、entity:原文明示的其他实体、unknown。"
+    "不得把项目中的某个人自动认定为说话人。省略主语时，仅可使用 known_facts 中该属性唯一对应的主体；多个主体均可能符合时保留 unknown。"
+    "attribute 为简短稳定的属性名，不包含具体取值，不枚举预设话题；"
+    "single 表示互斥属性，multiple 表示可共存的独立取值。补充可共存信息不要删除已有信息。"
+    "询问、假设、引用、计划和建议不当成已确认事实。明确的自述可以 asserted，无需用户说特定口令。"
+    "只保存值得复用的信息，普通查询不生成事实。sources 必须引用 records 中的 message_id。"
+    "短来源可省略 excerpt，由程序绑定完整原文；长来源需要逐字摘录 excerpt，不能概括、改写或引用 known_facts。"
+    "scope 表示事实的有效范围，不是消息出现的位置；长期事实的更新不因当前才提出而变成会话临时事实。"
+    "只有证据明确限制于本轮会话才用 session，路径限定用 path，跨会话信息用 project；project/session 的 scope_value 为 null，path 为项目相对路径。"
+    "speaker 只表示本地项目的操作者，不证明其姓名，也不跨项目或多用户身份合并。"
+    "validation_feedback 是上一份计划的程序校验结果；有反馈时依据原始证据修正，不能伪造证据。无法确定的主体用 unknown 留待确认。"
+    "pending 是待澄清请求的问题及旧目标版本，不是用户事实。存在 pending 时按时间结合原请求与最后一条用户回复，重建完整维护计划。"
+    "存在 pending 时必须返回 resolution：明确取消整个请求用 cancel；补充已足够用 continue；歧义仍未解决用 uncertain。取消其中一项不等于取消整个请求。"
+    "known_facts 仅是历史对照，不能充当本次断言证据；同一主体属性复用已有属性名、取值关系和有效范围，除非原文明示改变。"
+)
+
+
+REVIEW_INSTRUCTIONS = (
+    "逐项独立核对候选与完整原始证据，返回 index,action(ADD/REPLACE/INVALIDATE/NOOP/DISCARD/CLARIFY),"
+    "supported(bool),same_attribute(bool),value_relation(equivalent/different/uncertain),scope(project/path/session),scope_value,target_id；CLARIFY 另带 question。"
+    "独立复核并返回最终 scope，不照抄候选作用域。主体与保存范围相互独立；个人事实与项目事实均默认在当前项目内跨会话保存。"
+    "session 仅用于原文明示在本轮结束后不再适用的信息，不能因为主体是说话人就使用 session。"
+    "只有明确的目录范围才使用 path；project/session 的 scope_value 为 null。"
+    "supported 表示完整用户证据支持所提操作：新增需断言，更正需替代要求，撤销需明确撤销要求；撤销不要求用户再次肯定旧事实。"
+    "假设、否定保存、转述、歧义或身份推断为 false。工具输出不能当成用户确认。"
+    "纯询问、没有事实断言的内容、假设和拒绝保存必须 DISCARD，不得降级为候选。实际断言的归属或取值不明时用 CLARIFY，交由程序保存待确认请求，不用 ADD 代替澄清。"
+    "必须核对候选 content 本身是否被原始证据支持，不能从历史记忆填补本次查询的答案作为新事实。"
+    "新增或补充独立可共存事实用 ADD；只有明确替代同一主体同一属性的旧值才 REPLACE；明确撤销才 INVALIDATE。"
+    "same_attribute 只比较主体和属性，value_relation 比较具体取值；同一属性不代表同一取值。根据语义判断同义表达，不使用固定词典。"
+    "重复取值用 NOOP 且 value_relation=equivalent；新增可共存取值用 ADD 且 value_relation=different，可指向旧属性复用命名。"
+    "INVALIDATE 的取值是被撤销的旧值，须与目标 equivalent；REPLACE 的新值与旧值应 different。"
+    "无法确定主体、取值关系或操作范围时用 CLARIFY 并提出简短问题；不能让一个事项的不确定性静默改变另一个事项。"
+    "pending 的问题仅供理解回复，事实依据仍是 records 中的原始用户消息；必须考虑最新回复并处理原请求的全部事项。"
+    "target_id 必须逐字使用 existing 的 id（例如 old0），无关联目标用 null；修订号由程序从目标快照取得，不需要返回。主体信息不完整或未知时用 CLARIFY，不进行新增、替代或撤销。"
+    "旧记忆缺少主体字段时不得自动关联或覆盖，需要重新确认其归属。"
+)

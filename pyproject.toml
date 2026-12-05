@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 name = "recallforge"
 version = "0.1.0"
 description = "A coding agent with persistent project memory, hybrid retrieval, and reusable experience."
-readme = "README_CN.md"
+readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 keywords = ["ai", "agent", "coding", "cli", "memory", "rag", "qdrant"]

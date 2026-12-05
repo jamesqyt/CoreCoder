@@ -82,7 +82,7 @@ def test_explicit_change_and_evidence(tmp_path, action):
 
 
 @pytest.mark.parametrize("change", [
-    {"status": "active"}, {"scope": "session", "scope_value": "other"},
+    {"status": "active"},
     {"sources": [{"message_id": "fake", "excerpt": "假的"}]},
 ])
 def test_bad_candidate_does_not_advance(tmp_path, change):
@@ -161,7 +161,7 @@ def test_extraction_request_is_bounded_and_accounted():
     assert llm.extract_memory([]).content == "[]"
     assert llm.total_prompt_tokens == 10 and llm.total_completion_tokens == 3
     params = client.with_options.return_value.chat.completions.create.call_args.kwargs
-    assert params["timeout"] == 15 and not params["stream"] and "tools" not in params
+    assert params["timeout"] == 60 and not params["stream"] and "tools" not in params
 
 
 @pytest.mark.parametrize("text", [

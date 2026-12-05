@@ -47,6 +47,7 @@ class Config:
             project_env("API_KEY")
             or os.getenv("OPENAI_API_KEY")
             or os.getenv("DEEPSEEK_API_KEY")
+            or os.getenv("RECALLFORGE_API_KEY")
             or ""
         )
         return cls(

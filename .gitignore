@@ -19,3 +19,11 @@ venv/
 .env.*
 !.env.example
 problem.md
+
+# 公开数据由固定版本下载；提交抽样清单，不提交大体积原始历史。
+evaluation/datasets/longmemeval/data/
+
+# 评估运行日志、隔离数据库和评分结果。
+evaluation/runs/
+
+evaluation/

@@ -18,6 +18,7 @@ from openai import APIConnectionError, APIError, APITimeoutError, BadRequestErro
 
 from .config import project_env
 from .storage import data_dir
+from .memory.diagnostics import measured, count
 
 
 @dataclass
@@ -153,9 +154,10 @@ class LLM:
             + self.total_completion_tokens * output_rate / 1_000_000
         )
 
+    @measured("memory_api")
     def extract_memory(self, messages: list[dict]) -> LLMResponse:
         """提取使用独立的有界请求，不携带工具和聊天回调，费用计入同一账本。"""
-        timeout = float(project_env("MEMORY_TIMEOUT", "15"))
+        timeout = float(project_env("MEMORY_TIMEOUT", "60"))
         if not 1 <= timeout <= 120:
             raise ValueError("RECALLFORGE_MEMORY_TIMEOUT 必须在 1 到 120 秒之间")
         params = {
@@ -164,19 +166,36 @@ class LLM:
                   "stream": False,
                   "max_tokens": 4096, 
                   "timeout": timeout, 
-                  "temperature": 0
+                  "temperature": 0,
+                  "response_format": {"type": "json_object"}
                 }
-        # 沿用模型的推理模式配置，不继承工具或输出回调。
+        # 结构化提取关闭已知服务的思考模式，避免占满正文预算。
+        from urllib.parse import urlparse
+        host = urlparse(str(getattr(getattr(self, "client", None), "base_url", ""))).hostname or ""
+        if host.startswith("dashscope") and host.endswith(".aliyuncs.com"):
+            params["extra_body"] = {"enable_thinking": False}
+        elif host in {"localhost", "127.0.0.1", "::1"}:
+            params["extra_body"] = {"reasoning_effort": "none"}
+        # 沿用显式配置；默认配置不影响普通聊天。
+
         params.update({key: self.extra[key] for key in ("extra_body", "reasoning_effort") if key in self.extra})
         if hasattr(self, "client"):
             client = self.client.with_options(max_retries=0)
-            try:
-                response = client.chat.completions.create(**params)
-            except BadRequestError as exc:
-                if not _adapt_rejected_param(params, exc):
-                    raise
-                response = client.chat.completions.create(**params)
+            for attempt in range(3):
+                try:
+                    count("memory_requests")
+                    response = client.chat.completions.create(**params)
+                    break
+                except BadRequestError as exc:
+                    if attempt == 2:
+                        raise
+                    if "response_format" in params and "response_format" in str(exc).lower():
+                        params.pop("response_format")
+                    elif not _adapt_rejected_param(params, exc):
+                        raise
+                    count("parameter_retries")
         else:
+            count("memory_requests")
             response = self._call_with_retry(params, max_retries=1)
         usage = response.usage
         prompt = getattr(usage, "prompt_tokens", 0) or 0

@@ -19,7 +19,7 @@ from tests.conftest import get_tool
 
 def test_version():
     # regex instead of tomllib: the latter only exists on 3.11+ and CI runs 3.10
-    m = re.search(r'(?m)^version = "([^"]+)"', Path("pyproject.toml").read_text())
+    m = re.search(r'(?m)^version = "([^"]+)"', Path("pyproject.toml").read_text(encoding="utf-8"))
     assert m is not None
     assert __version__ == m.group(1)
 

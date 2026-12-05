@@ -13,6 +13,7 @@ from .embeddings import EmbeddingClient
 from .http import MemoryServiceError
 from .index_store import index_identity
 from .models import Memory
+from .diagnostics import span, failure
 from .vector_store import VectorStore
 
 
@@ -118,23 +119,24 @@ class MemoryRetriever:
         deadline = time.monotonic() + self.timeout
         query = query.strip()[:2000]
         """ 第一路：有界本地关键词扫描与小顶堆 Top-N"""
-        terms = query_terms(query)
-        limit = min(max(top_k * 4, 20), 60)
-        local = []
-        scanned = 0
-        for memory in self.store.scan_active_memories(project):
-            scanned += 1
-            if scanned > 2000:
-                result.partial = True
-                break
-            if applicable(memory, project, session_id, paths):
-                score = keyword_score(memory, terms)
-                if score:
-                    # 小顶堆只保留有限候选；不随记忆总量增长。
-                    heapq.heappush(local, (score, memory.id))
-                    if len(local) > limit:
-                        heapq.heappop(local)
-        local_ids = list(dict.fromkeys(mid for _, mid in sorted(local, reverse=True)))
+        with span("keyword_search"):
+            terms = query_terms(query)
+            limit = min(max(top_k * 4, 20), 60)
+            local = []
+            scanned = 0
+            for memory in self.store.scan_active_memories(project):
+                scanned += 1
+                if scanned > 2000:
+                    result.partial = True
+                    break
+                if applicable(memory, project, session_id, paths):
+                    score = keyword_score(memory, terms)
+                    if score:
+                        # 小顶堆只保留有限候选；不随记忆总量增长。
+                        heapq.heappush(local, (score, memory.id))
+                        if len(local) > limit:
+                            heapq.heappop(local)
+            local_ids = list(dict.fromkeys(mid for _, mid in sorted(local, reverse=True)))
         if not scanned:
             return result
         """ 第二路：向量检索、退避冷却与降级容错"""
@@ -153,19 +155,21 @@ class MemoryRetriever:
                 self._cached_embedding = EmbeddingClient(config)
 
             embedding = self.embedding or self._cached_embedding
-            values = embedding.embed([query], timeout=self._remaining(deadline))[0]
+            with span("query_embedding"):
+                values = embedding.embed([query], timeout=self._remaining(deadline))[0]
             identity = index_identity(config, embedding.version, embedding.dimension)
             vector = self.vector_factory(config, project, 
                                          embedding.dimension, 
                                          embedding.version)
-            points = vector.search(values, limit=limit, 
-                                   timeout=self._remaining(deadline))
+            with span("vector_search"):
+                points = vector.search(values, limit=limit, timeout=self._remaining(deadline))
             if len(points) == limit and limit < 60:
-                points = vector.search(values, limit=60, 
-                                       timeout=self._remaining(deadline))
+                with span("vector_search"):
+                    points = vector.search(values, limit=60, timeout=self._remaining(deadline))
             self._remaining(deadline)
             self._retry_at, self._failure = 0, None
         except Exception as exc:
+            failure(exc)
             # SDK 或测试替身的异常也不得透传地址、密钥；本地结果仍可使用。
             reason = str(exc) if isinstance(exc, MemoryServiceError) else "向量召回失败：" + type(exc).__name__
             result.degraded, result.reason = True, reason

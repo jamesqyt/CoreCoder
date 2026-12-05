@@ -64,8 +64,16 @@ class Memory:
     scope_value: str | None = None
     topic: str | None = None
     key: str | None = None
+    subject: str | None = None  # 旧记录保持未知，不自动推断主体。
+    attribute: str | None = None
+    cardinality: str = "single"
 
     def __post_init__(self):
+        if self.cardinality not in {"single", "multiple"}:
+            raise ValueError("事实取值类型无效")
+        for value in (self.subject, self.attribute):
+            if value is not None:
+                require_text(value, "主体或属性", 96)
         require_text(self.id, "记忆 ID")
         if self.scope not in {"project", "path", "session"}:
             raise ValueError("记忆作用域无效")

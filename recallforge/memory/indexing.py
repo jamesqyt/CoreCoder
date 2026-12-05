@@ -7,6 +7,7 @@ from dataclasses import replace
 
 from .config import MemoryConfig
 from .embeddings import EmbeddingClient
+from .diagnostics import measured, count, failure
 from .http import MemoryServiceError
 from .index_store import index_identity
 from .vector_store import VectorStore
@@ -22,6 +23,7 @@ class IndexSynchronizer:
         self._cached_embedding = None   # 缓存自动创建的 EmbeddingClient
         self.last_error = None
 
+    @measured("index_sync")
     def sync(self, project, limit=4):
         """ 每轮只消费少量任务；配置和网络失败可见，但不影响主对话。"""
         if not self.store.path.exists():    # SQLite数据库文件是不是存在
@@ -30,7 +32,10 @@ class IndexSynchronizer:
             with self.store.index_lock() as acquired:   # 获取锁
                 if acquired:
                     self._sync(project, limit)
+                else:
+                    count("index_lock_skips")
         except OSError as exc:
+            failure(exc)
             self.last_error = "索引同步锁不可用：" + type(exc).__name__
             logging.getLogger(__name__).warning(self.last_error)
 
@@ -52,9 +57,10 @@ class IndexSynchronizer:
             if not remaining or active is None:
                 return
             
-            failure = self.store.extraction_failure(project, "__index__")   # 查询索引同步的失败退避记录
-            if failure and failure["retry_at"] > time.time():   # 冷却期
-                self.last_error = failure["data"]   # 添加到错误信息中
+            pending_failure = self.store.extraction_failure(project, "__index__")   # 查询索引同步的失败退避记录
+            if pending_failure and pending_failure["retry_at"] > time.time():   # 冷却期
+                count("index_backoff")
+                self.last_error = pending_failure["data"]   # 添加到错误信息中
                 return
             if self.embedding is not None:
                 embedding = self.embedding
@@ -77,6 +83,7 @@ class IndexSynchronizer:
                     self._consume(job, config, embedding, cache)
 
         except Exception as exc:
+            failure(exc)
             self.last_error = str(exc)
             try:
                 self.store.extraction_failure(project, "__index__", exc)    # 失败写入退避记录
@@ -86,10 +93,12 @@ class IndexSynchronizer:
             logging.getLogger(__name__).warning("记忆索引尚未同步：%s", self.last_error)
 
     def _consume(self, job, config, embedding, cache):
+        count("index_jobs")
         try:
             self._run(job, config, embedding, cache)
             self.store.finish_index(job)    # _run成功就调这个标记任务完成
         except Exception as exc:
+            failure(exc)
             self.last_error = str(exc)
             self.store.finish_index(job, exc)   # 记录任务失败/重试状态。
 

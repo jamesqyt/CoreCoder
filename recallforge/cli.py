@@ -434,6 +434,7 @@ def _show_help():
         "  /plan          Toggle plan mode: read-only, then a plan to approve\n"
         "  /save          Save session to disk\n"
         "  /memory        记忆管理：status/list/show/confirm/reject/invalidate/history/retry；索引：index-status/index-sync/reindex\n"
+        "  /memory diagnostics [1-32|clear]  查看或清空有界运行诊断（默认最近5次）\n"
         "  /memory recall-status  查看最近召回及实际注入的记忆、预算和降级状态\n"
         "  /storage       查看本地状态存储用量；/storage clean 清理过期会话\n"
         "  /pin /unpin    固定或取消固定当前会话\n"

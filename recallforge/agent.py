@@ -14,8 +14,6 @@ import inspect
 import copy
 import logging
 import sqlite3
-import re
-from pathlib import Path
 from uuid import uuid4
 
 from .context import ContextManager, estimate_tokens
@@ -23,15 +21,18 @@ from .llm import LLM
 from .session import SessionState, _new_session_id, get_state_store, save_state
 from .memory.models import now
 from .memory.service import MemoryService
+from .memory.diagnostics import span, measured
+from .memory.access import deny_tool
 from .messages import MessageRecord, repair_pending
 from .state_store import StorageFullError
-from .storage import project_id, project_root
+from .storage import project_id, project_root, data_dir
 from .permissions import Permission
 from .prompt import MEMORY_RULES, PLAN_MODE_PROMPT, system_prompt
 from .tools import ALL_TOOLS
 from .tools.agent import AgentTool
 from .tools.base import Tool
 from .tools.todo import TodoWriteTool
+from .tools.memory import MemorySearchTool, MemoryUpdateTool
 
 
 class Agent:
@@ -62,18 +63,16 @@ class Agent:
         self.snapshot_truncated = False
         self.storage_error: str | None = None
         # 默认工具模板不能共享会话状态，否则恢复待办会污染其他 Agent。
-        self.tools = tools if tools is not None else [copy.copy(tool) for tool in ALL_TOOLS]
+        self.tools = list(tools) if tools is not None else [copy.copy(tool) for tool in ALL_TOOLS]
         if tools is None:
             for tool in self.tools:
                 if isinstance(tool, TodoWriteTool):
                     tool._tasks = []
         self.permission = permission    # 用于权限控制
         self.hooks = hooks      # 生命周期的钩子
-        self._tool_by_name = {t.name: t for t in self.tools}
         self.messages: list[dict] = []      # 可以看作是实际的上下文，是整个对话历史
         self.context = ContextManager(max_tokens=max_context_tokens)    # 一个 ContextManager 实例，专门负责上下文压缩
         self.max_rounds = max_rounds
-        self._system = system_prompt(self.tools)    # 根据当前加载的工具集，动态生成系统提示词
         self.plan_mode = False  # toggled by /plan; while on, mutating tools are refused
 
         # wire up sub-agent capability
@@ -83,10 +82,12 @@ class Agent:
                 t._parent_agent = self
 
         self._todo = next((t for t in self.tools if isinstance(t, TodoWriteTool)), None)    # 待办事项工具提取
+        self._bind_memory_tools()
 
     def _full_messages(self) -> list[dict]:
         """ 把工具模式、代办工具等信息都加入到提示词（message）中"""
         system = self._system + "\n\n" + MEMORY_RULES
+        system += "\n当前项目长期记忆可用性：" + self.memory.availability(self.project_id, self.session_id)
         # re-injected every round, like the task list below, so a toggle made
         # between turns takes effect on the very next request
         if self.plan_mode:
@@ -107,38 +108,18 @@ class Agent:
         remaining = budget - estimate_tokens(self.messages)
         if remaining < 0:
             raise ValueError("当前任务和工具结果仍超出上下文预算，请缩小任务或增加上下文窗口")
-        memory = self.memory.context_message(self.project_id, self.session_id, remaining)
-        # 临时参考块不进入 self.messages；压缩、快照和后续记忆提取只处理真实历史。
-        return [system_message] + ([memory] if memory else []) + copy.deepcopy(self.messages)
+        # 记忆由工具结果进入对话，不再自动插入重复参考块。
+        pending = self.memory.pending_message(self.project_id, self.session_id, remaining)
+        return [system_message] + ([pending] if pending else []) + copy.deepcopy(self.messages)
 
-    def _recall_input(self, user_input):
-        """当前问题优先；简短指代补充最近用户任务，只接受明确的项目内路径。"""
-        query = user_input[:2000]
-        followup = re.compile(r"继续|接着|这个问题|刚才|上述|continue|go on|that issue", re.I)
-        if len(user_input) < 60 and followup.search(user_input):
-            for message in reversed(self.messages[:-1]):
-                text = message.get("content") or ""
-                if (message.get("role") == "user" and text
-                        and not text.startswith((self.context._SUMMARY_MARKER, self.context._COLLAPSE_MARKER))
-                        and not (len(text) < 60 and followup.search(text))):
-                    query = (query + "\n此前用户任务：" + text)[:2000]
-                    break
-        paths = []
-        root = self.project_root.resolve()
-        tokens = re.findall(r'`([^`\n]+)`|"([^"\n]+)"|\'([^\'\n]+)\'|([^\s`"\'，。；！？（）()]+)', query)
-        for match in tokens[:100]:
-            token = next(part for part in match if part).strip(",;!?，。；！？")
-            token = token.replace("\\", "/")
-            if "/" not in token or "://" in token or len(token) > 1024 or ".." in token.split("/"):
-                continue
-            try:
-                path = Path(token)
-                relative = (path if path.is_absolute() else root / path).resolve().relative_to(root).as_posix()
-                if ":" not in relative:
-                    paths.append(relative)
-            except (OSError, ValueError):
-                continue
-        return query, tuple(dict.fromkeys(paths))
+    def _bind_memory_tools(self, sequence=0):
+        """每轮绑定真实用户来源；恢复、重置和子代理均不复用旧实例。"""
+        self.tools = [t for t in self.tools if t.name not in {"memory_search", "memory_update"}]
+        self.tools.append(MemorySearchTool(self.memory, self.project_id, self.session_id))
+        if self.parent_session_id is None:
+            self.tools.append(MemoryUpdateTool(self.memory, self.project_id, self.session_id, sequence))
+        self._tool_by_name = {t.name: t for t in self.tools}
+        self._system = system_prompt(self.tools)
 
     def _tool_schemas(self) -> list[dict]:
         """ 转化为openai的工具格式"""
@@ -216,7 +197,9 @@ class Agent:
         if self.snapshot_truncated or self.history_incomplete:
             logging.getLogger(__name__).warning("恢复的会话包含截断或不完整历史。")
         self.save()
-        self.memory.process(self.project_id, self.session_id, force=True)
+        self._bind_memory_tools()
+        if not self.plan_mode and self.parent_session_id is None:
+            self.memory.process(self.project_id, self.session_id, force=True)
 
     def _repair_history(self):
         """ 修补未知工具结果并记录恢复来源"""
@@ -237,39 +220,46 @@ class Agent:
             self._storage_failed(exc)
 
     def chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None) -> str:
-        self.memory.clear_recall()
-        self._turn_id = "turn_" + uuid4().hex
-        self.turn_status = "running"
-        try:
-            result = self._chat(user_input, on_token, on_tool, on_reasoning)
-            if self.turn_status == "running":
-                self.turn_status = "finished"
-            return result
-        except KeyboardInterrupt:
-            self.turn_status = "interrupted"
-            raise
-        except Exception:
-            self.turn_status = "failed"
-            self._repair_history()
-            raise
-        finally:
-            if self.save():
-                self.memory.process(self.project_id, self.session_id)
+        with self.memory.diagnostics.trace(self.project_id, self.session_id, "chat"):
+            with span("chat"):
+                self.memory.clear_recall()
+                self._turn_id = "turn_" + uuid4().hex
+                self.turn_status = "running"
+                try:
+                    result = self._chat(user_input, on_token, on_tool, on_reasoning)
+                    if self.turn_status == "running":
+                        self.turn_status = "finished"
+                    return result
+                except KeyboardInterrupt:
+                    self.turn_status = "interrupted"
+                    raise
+                except Exception:
+                    self.turn_status = "failed"
+                    self._repair_history()
+                    raise
+                finally:
+                    if self.save() and not self.plan_mode and self.parent_session_id is None:
+                        self.memory.process(self.project_id, self.session_id)
 
     def _chat(self, user_input: str, on_token=None, on_tool=None, on_reasoning=None) -> str:
         """Process one user message. May involve multiple LLM/tool rounds."""
+        try:
+            if not self.plan_mode and self.parent_session_id is None:
+                self.memory.recover_pending(self.project_id, self.session_id)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("旧会话补处理失败：%s", type(exc).__name__)
         self._record_message({"role": "user", "content": user_input})
-        self.memory.process(self.project_id, self.session_id, immediate=self._sequence)
-        query, paths = self._recall_input(user_input)
-        self.memory.recall(self.project_id, self.session_id, query, paths=paths)
+        # 不再先做意图分类；模型结合完整对话选择普通工具、记忆工具或直接回答。
+        self._bind_memory_tools(self._sequence)
 
         for _ in range(self.max_rounds):
-            resp = self.llm.chat(
-                messages=self._full_messages(),
-                tools=self._tool_schemas(),
-                on_token=on_token,
-                on_reasoning=on_reasoning,
-            )
+            with span("answer"):
+                resp = self.llm.chat(
+                    messages=self._full_messages(),
+                    tools=self._tool_schemas(),
+                    on_token=on_token,
+                    on_reasoning=on_reasoning,
+                )
 
             # no tool calls -> LLM is done, return text
             if not resp.tool_calls:
@@ -281,19 +271,28 @@ class Agent:
             self._record_message(resp.message)
 
             try:
-                if len(resp.tool_calls) == 1:
-                    tc = resp.tool_calls[0]
-                    if on_tool:
-                        on_tool(tc.name, tc.arguments)
-                    result = self._pre_hooks(tc) or self._permit(tc)
-                    if result is None:
-                        result = self._exec_tool(tc)
-                        self._post_hooks(tc, result)
-                    self._record_message({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": result,
-                    })
+                if len(resp.tool_calls) == 1 or any(
+                        tc.name in {"memory_search", "memory_update"} for tc in resp.tool_calls):
+                    # 含记忆操作的批次按返回顺序执行，避免共享召回状态或更新目标竞争。
+                    for tc in resp.tool_calls:
+                        if on_tool:
+                            on_tool(tc.name, tc.arguments)
+                        result = self._pre_hooks(tc) or self._permit(tc)
+                        if result is not None and tc.name == "memory_update":
+                            # 拒绝结果也要阻止之后的自动提取，但不能冒充保存成功。
+                            try:
+                                self.memory.skip_update(self.project_id, self.session_id,
+                                                        self._tool_by_name[tc.name].sequence)
+                            except Exception as exc:
+                                logging.getLogger(__name__).warning("记忆拒绝记录未保存：%s", type(exc).__name__)
+                        if result is None:
+                            result = self._exec_tool(tc)
+                            self._post_hooks(tc, result)
+                        self._record_message({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": result,
+                        })
                 else:
                     # parallel execution for multiple tool calls
                     results = self._exec_tools_parallel(resp.tool_calls, on_tool)
@@ -315,9 +314,16 @@ class Agent:
         self.turn_status = "round_limit"
         return "(reached maximum tool-call rounds)"
 
+    def _tool_denial(self, tc):
+        return deny_tool(self.tools, tc.name, tc.arguments,
+                         self.state_store.path, data_dir())
+
     def _pre_hooks(self, tc) -> str | None:
         """PreToolUse hooks, fired before consent. A string return blocks the
         call and becomes the tool result the model sees; None lets it through."""
+        denial = self._tool_denial(tc)
+        if denial:
+            return denial
         if self.hooks is None:
             return None
         return self.hooks.run_pre(tc.name, tc.arguments)
@@ -342,8 +348,12 @@ class Agent:
             return None
         return self.permission.check(tc.name, tc.arguments)
 
+    @measured("tools")
     def _exec_tool(self, tc) -> str:
         """Execute a single tool call, returning the result string."""
+        denial = self._tool_denial(tc)
+        if denial:
+            return denial
         tool = self._tool_by_name.get(tc.name)
         if tool is None:
             return f"Error: unknown tool '{tc.name}'"
@@ -359,6 +369,7 @@ class Agent:
         except Exception as e:  # noqa: BLE001
             return f"Error executing {tc.name}: {e}"
 
+    @measured("tools")
     def _exec_tools_parallel(self, tool_calls, on_tool=None) -> list[str]:
         """Run multiple tool calls concurrently using threads.
 
@@ -424,7 +435,7 @@ class Agent:
 
     def flush_memory(self):
         """正常退出或重置时只补处理一个有界批次，不阻塞无限积压。"""
-        if self.messages and self.save():
+        if self.messages and not self.plan_mode and self.parent_session_id is None and self.save():
             self.memory.process(self.project_id, self.session_id, force=True)
 
     def reset(self):
@@ -440,6 +451,7 @@ class Agent:
         self.turn_status = "finished"
         self.history_incomplete = self.snapshot_truncated = self.pinned = False
         self.storage_error = None
+        self._bind_memory_tools()
         # a user-visible reset must not leak the dead conversation's checklist
         # into the next system prompt
         todo = self._tool_by_name.get("todo_write")

@@ -99,7 +99,7 @@ def test_extraction_timeout_uses_only_project_setting(monkeypatch):
 
     monkeypatch.setenv("CORECODER_MEMORY_TIMEOUT", "30")
     llm.extract_memory([])
-    assert llm.client.with_options.return_value.chat.completions.create.call_args.kwargs["timeout"] == 15
+    assert llm.client.with_options.return_value.chat.completions.create.call_args.kwargs["timeout"] == 60
     monkeypatch.setenv("RECALLFORGE_MEMORY_TIMEOUT", "45")
     llm.extract_memory([])
     assert llm.client.with_options.return_value.chat.completions.create.call_args.kwargs["timeout"] == 45
